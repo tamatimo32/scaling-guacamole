@@ -24,9 +24,10 @@ Polymarket_BTC_Bot/
 │   │   └── trader.py          # L1/L2 CLOB execution + keyless DRY_RUN fallback + CTF Auto-Redeem
 │   ├── strategies/
 │   │   ├── quant_math.py      # Logit/Sigmoid, TWAP-aware N(d2), Bayesian Log-Odds, LAS, Nov-2026 Fees, Brier-Kelly, DSR
-│   │   ├── custom_indicators.py # <-- PLUG YOUR CUSTOM TECHNICAL INDICATORS HERE
+│   │   ├── custom_indicators.py # Causal Wilder DMI (ADX/+DI/-DI), Bollinger Bands & contrarian OFI filter
 │   │   ├── classic_late_entry.py# Classic end-of-market leading-side strategy (legacy clutter removed)
-│   │   └── quant_pdf_strategy.py# Quantitative TWAP-N(d2) + OFI + Indicator Meta-Filter + Brier-Kelly strategy
+│   │   ├── quant_pdf_strategy.py# Quantitative TWAP-N(d2) + Contrarian OFI + Brier-Kelly strategy
+│   │   └── bb_adx_strategy.py   # Multi-TF (15s/1m/5m) Bollinger Band + Wilder ADX/+DI/-DI + TWAP strategy
 │   ├── data_pipeline/         # Historical CSV builder & live WebSocket L2 book recorder
 │   ├── analytics/             # Leak-free 1s replay engine, Brier calibration & HTML dashboard
 │   └── execution/             # Hardened single-process live/dry-run engine
@@ -61,7 +62,8 @@ All commands below assume your working directory is `Polymarket_BTC_Bot/`.
 | :--- | :--- |
 | **1. Connectivity & API Health Check** | `run_live_bot.py --diagnose` |
 | **2. Safe Dry-Run (Classic End-of-Market Strategy)** | `run_live_bot.py --dry-run --strategy classic` |
-| **3. Safe Dry-Run (New Quantitative PDF Strategy)** | `run_live_bot.py --dry-run --strategy quant` |
+| **3. Safe Dry-Run (Pure-Math Quant Strategy)** | `run_live_bot.py --dry-run --strategy quant` |
+| **3b. Safe Dry-Run (Multi-TF BB + Wilder ADX/DI Strategy)** | `run_live_bot.py --dry-run --strategy bb_adx` |
 | **4. Real-Money LIVE Trading (Classic Baseline)** | `run_live_bot.py --live --strategy classic --stake 10` |
 | **5. Real-Money LIVE Trading (Once Quant Strategy Is Proven)** | `run_live_bot.py --live --strategy quant` |
 | **6. Customise Entry Window / Stop-Loss on the Fly** | `run_live_bot.py --dry-run --entry-min-sec 25 --entry-max-sec 55 --stop-loss-pct 25` |
@@ -94,9 +96,9 @@ All commands below assume your working directory is `Polymarket_BTC_Bot/`.
 
 | Goal | Command |
 | :--- | :--- |
-| **1. Compare `classic` vs. `quant` Side-by-Side + Brier Calibration** | `evaluate_strategy.py --strategy compare` |
-| **2. Evaluate Only Classic Strategy** | `evaluate_strategy.py --strategy classic --half-spread 0.01` |
-| **3. Evaluate Quant Strategy with Stricter Edge & Multiple-Testing Penalty** | `evaluate_strategy.py --strategy quant --min-net-edge 0.03 --trials 10` |
+| **1. Compare `classic`, `quant`, and `bb_adx` Side-by-Side (Live-CLOB Lag Aligned)** | `evaluate_strategy.py --strategy compare` |
+| **2. Evaluate Multi-TF BB + Wilder ADX/DI Strategy** | `evaluate_strategy.py --strategy bb_adx --obs-lag-sec 4 --fill-lag-sec 5 --trials 10` |
+| **3. Evaluate Pure-Math Quant Strategy** | `evaluate_strategy.py --strategy quant --min-net-edge 0.03 --trials 10` |
 
 * **Outputs:**
   * `data/evaluation_trades_classic.csv` & `data/evaluation_trades_quant.csv`

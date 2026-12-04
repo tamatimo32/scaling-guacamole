@@ -11,6 +11,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import numpy as np
 import pandas as pd
 import requests
 import websocket
@@ -50,9 +51,11 @@ class BtcPriceClient:
         self.session.headers.update({"Accept": "application/json", "User-Agent": "PolymarketBTCBot/2.0"})
 
         self._lock = threading.Lock()
-        # Rolling (epoch_sec_int, price) buffer for 60s TWAP and 1s realised vol
-        self._sec_buffer: deque[tuple[int, float]] = deque(maxlen=900)
+        # Rolling (epoch_sec_int, price) buffer for 60s/300s RV, 60s TWAP, and 15s bars
+        self._sec_buffer: deque[tuple[int, float]] = deque(maxlen=1800)
         self._minute_open_cache: dict[int, float] = {}
+        self._tf_cache_minute: int = -1
+        self._tf_cached_row: dict[str, float] = {}
         self._last_spot: Optional[float] = None
         self._last_spot_ts: float = 0.0
         self._last_spot_src: str = "uninitialized"
@@ -69,8 +72,8 @@ class BtcPriceClient:
     # Live lifecycle
     # ------------------------------------------------------------------
 
-    def start(self, seed_history_sec: int = 360) -> None:
-        """Seed recent 1s BTC history and optionally start PolyBolt WebSocket."""
+    def start(self, seed_history_sec: int = 900) -> None:
+        """Seed recent 1s BTC history (15m for 15s ADX/BB + 300s RV) and optionally start PolyBolt WebSocket."""
         try:
             now_dt = datetime.now(timezone.utc)
             df = self.fetch_klines_1s_rest(now_dt - timedelta(seconds=seed_history_sec), now_dt)
@@ -305,7 +308,135 @@ class BtcPriceClient:
             vals = [px for ts, px in self._sec_buffer if start_lock <= ts <= min(now_sec, end_epoch)]
         return float(np.mean(vals)) if vals else None
 
-    def get_market_btc_snapshot(self, market: dict[str, Any]) -> BtcSnapshot:
+    @staticmethod
+    def _dmi_bb_from_ohlc(
+        high: np.ndarray,
+        low: np.ndarray,
+        close: np.ndarray,
+        *,
+        adx_len: int,
+        bb_len: int,
+    ) -> dict[str, float]:
+        """Compute latest completed-bar Wilder ADX/+DI/-DI/slope and Bollinger mid/std from OHLC arrays."""
+        n = len(close)
+        if n < max(bb_len, 2 * adx_len + 3):
+            return {}
+        tr = np.zeros(n)
+        pdm = np.zeros(n)
+        mdm = np.zeros(n)
+        for i in range(1, n):
+            up = high[i] - high[i - 1]
+            dn = low[i - 1] - low[i]
+            pdm[i] = up if (up > dn and up > 0.0) else 0.0
+            mdm[i] = dn if (dn > up and dn > 0.0) else 0.0
+            tr[i] = max(high[i] - low[i], abs(high[i] - close[i - 1]), abs(low[i] - close[i - 1]))
+
+        pdi = np.zeros(n)
+        mdi = np.zeros(n)
+        dx = np.zeros(n)
+        adx = np.full(n, np.nan)
+        tr_s = float(np.sum(tr[1 : adx_len + 1]))
+        p_s = float(np.sum(pdm[1 : adx_len + 1]))
+        m_s = float(np.sum(mdm[1 : adx_len + 1]))
+        for i in range(adx_len + 1, n):
+            tr_s = tr_s - (tr_s / adx_len) + tr[i]
+            p_s = p_s - (p_s / adx_len) + pdm[i]
+            m_s = m_s - (m_s / adx_len) + mdm[i]
+            pdi[i] = 100.0 * (p_s / tr_s) if tr_s > 0.0 else 0.0
+            mdi[i] = 100.0 * (m_s / tr_s) if tr_s > 0.0 else 0.0
+            denom = pdi[i] + mdi[i]
+            dx[i] = 100.0 * abs(pdi[i] - mdi[i]) / denom if denom > 0.0 else 0.0
+        s_idx = 2 * adx_len
+        adx[s_idx] = float(np.mean(dx[adx_len + 1 : s_idx + 1]))
+        for i in range(s_idx + 1, n):
+            adx[i] = ((adx[i - 1] * (adx_len - 1)) + dx[i]) / adx_len
+
+        bb_slice = close[-bb_len:]
+        bb_mid = float(np.mean(bb_slice))
+        bb_std = float(np.std(bb_slice, ddof=0))
+        di_norm = float((pdi[-1] - mdi[-1]) / max(pdi[-1] + mdi[-1], 1.0))
+        slope = float(adx[-1] - adx[-3]) if not np.isnan(adx[-3]) else 0.0
+        return {
+            "bb_mid": bb_mid,
+            "bb_std": max(bb_std, 0.5),
+            "adx": float(adx[-1]),
+            "adx_slope": slope,
+            "di_norm": di_norm,
+        }
+
+    def get_live_indicator_frame(self, spot_price: Optional[float] = None) -> pd.DataFrame:
+        """
+        Build a 1-row causal feature DataFrame (`rv_300s_per_sqrt_sec`, `tf15s_*`, `tf1m_*`, `tf5m_*`)
+        for live `BbAdxStrategy` / `QuantPdfStrategy` evaluation:
+        - `1m` (ADX-14, BB-20) & `5m` (ADX-10, BB-12) completed bars are refreshed once per UTC minute via REST klines.
+        - `15s` (ADX-10, BB-20) completed bars & `rv_300s_per_sqrt_sec` are computed directly from `_sec_buffer`.
+        """
+        now_sec = int(time.time())
+        cur_minute = now_sec // 60
+        _, rv_300 = self.get_rolling_twap_and_rv(window_sec=300)
+
+        # Refresh completed 1m and 5m bar stats once per UTC minute boundary
+        if cur_minute != self._tf_cache_minute:
+            cached: dict[str, float] = {}
+            for interval, limit, adx_l, bb_l, pref in (
+                ("1m", 60, 14, 20, "tf1m_"),
+                ("5m", 45, 10, 12, "tf5m_"),
+            ):
+                for sym in dict.fromkeys([self.symbol, "BTCUSDT"]):
+                    raw = self._binance_get("/api/v3/klines", {"symbol": sym, "interval": interval, "limit": limit}, timeout=4.0)
+                    if isinstance(raw, list) and len(raw) >= 35:
+                        # Drop the still-forming last bar (`raw[:-1]`) to stay 100% causal!
+                        closed = raw[:-1]
+                        h = np.array([float(r[2]) for r in closed], dtype=float)
+                        l = np.array([float(r[3]) for r in closed], dtype=float)
+                        c = np.array([float(r[4]) for r in closed], dtype=float)
+                        stats = self._dmi_bb_from_ohlc(h, l, c, adx_len=adx_l, bb_len=bb_l)
+                        for k, v in stats.items():
+                            cached[f"{pref}{k}"] = v
+                        break
+            if cached:
+                with self._lock:
+                    self._tf_cached_row = cached
+                    self._tf_cache_minute = cur_minute
+
+        with self._lock:
+            row_dict: dict[str, Any] = dict(self._tf_cached_row)
+            sec_pts = list(self._sec_buffer)
+
+        # Compute causal completed 15s bars from `_sec_buffer`
+        cur_15s_id = now_sec // 15
+        if len(sec_pts) >= 350:
+            sec_df = pd.DataFrame(sec_pts, columns=["ts_utc_sec", "btc_close"])
+            sec_df["bar_id"] = sec_df["ts_utc_sec"] // 15
+            sec_df = sec_df[sec_df["bar_id"] < cur_15s_id]
+            bars15 = sec_df.groupby("bar_id", as_index=False).agg(
+                high=("btc_close", "max"),
+                low=("btc_close", "min"),
+                close=("btc_close", "last"),
+            )
+            if len(bars15) >= 25:
+                st15 = self._dmi_bb_from_ohlc(
+                    bars15["high"].to_numpy(float),
+                    bars15["low"].to_numpy(float),
+                    bars15["close"].to_numpy(float),
+                    adx_len=10,
+                    bb_len=20,
+                )
+                for k, v in st15.items():
+                    row_dict[f"tf15s_{k}"] = v
+
+        px = spot_price if spot_price is not None else self._last_spot
+        if px is not None:
+            for pref in ("tf15s_", "tf1m_", "tf5m_"):
+                if f"{pref}bb_mid" in row_dict and f"{pref}bb_std" in row_dict:
+                    row_dict[f"{pref}bb_z"] = (float(px) - row_dict[f"{pref}bb_mid"]) / max(row_dict[f"{pref}bb_std"], 0.5)
+
+        if rv_300 is not None:
+            row_dict["rv_300s_per_sqrt_sec"] = rv_300
+
+        return pd.DataFrame([row_dict]) if row_dict else pd.DataFrame()
+
+    def get_market_btc_snapshot(self, market: dict[str, Any], prefer_open_twap: bool = False) -> BtcSnapshot:
         spot, spot_src = self.get_live_spot()
         twap_60s, rv_sec = self.get_rolling_twap_and_rv(window_sec=60)
         locked_twap = self.get_locked_settlement_twap(market.get("end_time"))
@@ -313,7 +444,10 @@ class BtcPriceClient:
         target = sf(market.get("target_price"))
         target_src = "polymarket_target"
         open_twap = self.get_opening_twap_reference(market["start_time"])
-        if target is None or (open_twap is not None and abs(target - open_twap) > 2500):
+        if prefer_open_twap and open_twap is not None:
+            target = open_twap
+            target_src = "computed_open_twap_60s"
+        elif target is None or (open_twap is not None and abs(target - open_twap) > 2500):
             if open_twap is not None:
                 target = open_twap
                 target_src = "computed_open_twap_60s"

@@ -32,15 +32,27 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Evaluate & verify Polymarket BTC 5m strategies on historical CSVs")
     p.add_argument(
         "--strategy",
-        choices=["classic", "quant", "compare"],
+        choices=["classic", "quant", "bb_adx", "compare"],
         default="compare",
-        help="Strategy to evaluate (`classic`, `quant`, or `compare` for side-by-side)",
+        help="Strategy to evaluate (`classic`, `quant`, `bb_adx`, or `compare` for side-by-side)",
     )
     p.add_argument(
         "--half-spread",
         type=float,
         default=0.01,
         help="Assumed effective half-spread in USDC per share on historical trade prints (default 0.01 = 2c spread)",
+    )
+    p.add_argument(
+        "--obs-lag-sec",
+        type=int,
+        default=4,
+        help="Polygon /v2/trades block-timestamp lag alignment for live CLOB observation (default 4s; pass 0 for raw tape)",
+    )
+    p.add_argument(
+        "--fill-lag-sec",
+        type=int,
+        default=5,
+        help="Post-decision taker fill timestamp shift (default 5s = 4s Polygon block lag + 1s taker latency; pass 0 for raw tape)",
     )
     p.add_argument(
         "--trials",
@@ -88,7 +100,7 @@ def main() -> int:
     panel_df = load_or_build_panel(panel_csv=args.panel_csv)
     print(f"Loaded synced 1s panel: {len(panel_df):,} rows across {panel_df['slug'].nunique()} BTC 5m markets.")
 
-    strategies = ["classic", "quant"] if args.strategy == "compare" else [args.strategy]
+    strategies = ["classic", "quant", "bb_adx"] if args.strategy == "compare" else [args.strategy]
     last_trades, last_metrics = None, None
 
     for strat in strategies:
@@ -97,6 +109,8 @@ def main() -> int:
             strategy_name=strat,
             assumed_half_spread=args.half_spread,
             n_trials_tested=args.trials,
+            obs_lag_sec=args.obs_lag_sec,
+            fill_lag_sec=args.fill_lag_sec,
         )
         _print_summary(f"Strategy: {strat}", metrics)
         out_csv = Path(Config.EVAL_TRADES_CSV).with_name(f"evaluation_trades_{strat}.csv")

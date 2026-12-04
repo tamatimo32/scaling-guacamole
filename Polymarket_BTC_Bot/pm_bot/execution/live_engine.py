@@ -832,10 +832,22 @@ class LiveBotEngine:
                     time.sleep(self._poll_interval(secs_left))
                     continue
 
-                btc_snap = self.btc_client.get_market_btc_snapshot(target_mkt)
+                use_quant_twap = self.strategy.name in {"quant", "bb_adx"}
+                btc_snap = self.btc_client.get_market_btc_snapshot(target_mkt, prefer_open_twap=use_quant_twap)
+                btc_hist = (
+                    self.btc_client.get_live_indicator_frame(btc_snap.spot_price)
+                    if use_quant_twap
+                    else None
+                )
                 reasons: list[str] = []
                 decision = self.strategy.evaluate_entry(
-                    target_mkt, yb, nb, btc_snap, secs_left, fail_reasons=reasons
+                    target_mkt,
+                    yb,
+                    nb,
+                    btc_snap,
+                    secs_left,
+                    btc_1s_history=btc_hist,
+                    fail_reasons=reasons,
                 )
                 if decision is None:
                     if Config.VERBOSE:
