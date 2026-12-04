@@ -21,6 +21,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from pm_bot.clients.btc_price_client import BtcPriceClient
 from pm_bot.clients.gamma_client import GammaClient
+from pm_bot.clients.telegram_notifier import TelegramNotifier
 from pm_bot.config import Config
 from pm_bot.execution.live_engine import LiveBotEngine
 from pm_bot.strategies.base import create_strategy
@@ -76,7 +77,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Active strategy: 'classic', 'quant' (Pure Math TWAP+OFI), or 'bb_adx' (Multi-TF BB+Wilder ADX/DI)",
     )
-    p.add_argument("--stake", type=float, default=None, help="Override STAKE_USDC per trade")
+    p.add_argument("--stake", type=float, default=None, help="Override STAKE_USDC per trade (disables Kelly sizing unless --kelly is passed)")
+    p.add_argument("--kelly", action="store_true", help="Keep fractional Kelly sizing active even when --stake is set")
+    p.add_argument("--no-kelly", action="store_true", help="Force fixed STAKE_USDC sizing on quant / bb_adx strategies")
     p.add_argument("--entry-min-sec", type=float, default=None, help="Min seconds before close to enter (e.g. 25)")
     p.add_argument("--entry-max-sec", type=float, default=None, help="Max seconds before close to enter (e.g. 65)")
     p.add_argument("--min-price", type=float, default=None, help="Minimum share price gate (e.g. 0.52)")
@@ -88,6 +91,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--csv-out", type=str, default=None, help="Custom path for analytical live_trades.csv")
     p.add_argument("--quiet", action="store_true", help="Reduce routine scan log output")
     p.add_argument("--diagnose", action="store_true", help="Check Gamma + CLOB + BTC connectivity and exit")
+    p.add_argument("--test-telegram", action="store_true", help="Send a test Telegram message using .env credentials and exit")
+    p.add_argument("--no-telegram", action="store_true", help="Disable Telegram notifications for this run")
     p.add_argument("--status", action="store_true", help="Print current runtime state JSON and exit")
     p.add_argument("--reset-halt", action="store_true", help="Clear halted state in live_state.json and exit")
     return p
@@ -102,6 +107,14 @@ def main() -> int:
         return reset_halt()
     if args.diagnose:
         return run_diagnostics()
+    if args.test_telegram:
+        tg = TelegramNotifier(enabled=True)
+        ok, detail = tg.send_sync("✅ Polymarket BTC Bot: Telegram notification test succeeded!")
+        log(f"Telegram test: {'SUCCESS' if ok else 'FAILED'} ({detail})")
+        return 0 if ok else 1
+
+    if args.no_telegram:
+        Config.TELEGRAM_ENABLED = False
 
     if args.dry_run:
         Config.DRY_RUN = True
@@ -112,6 +125,12 @@ def main() -> int:
         Config.ACTIVE_STRATEGY = args.strategy
     if args.stake is not None:
         Config.STAKE_USDC = args.stake
+        if not args.kelly:
+            Config.QUANT_USE_KELLY_SIZING = False
+    if args.no_kelly:
+        Config.QUANT_USE_KELLY_SIZING = False
+    elif args.kelly:
+        Config.QUANT_USE_KELLY_SIZING = True
     if args.entry_min_sec is not None:
         Config.ENTRY_WINDOW_MIN_SEC = args.entry_min_sec
     if args.entry_max_sec is not None:

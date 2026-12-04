@@ -21,6 +21,7 @@ Polymarket_BTC_Bot/
 │   │   ├── data_api_v2.py     # Polymarket Data API v2 (/v2/trades cursor pagination, /v2/positions, /v2/value)
 │   │   ├── btc_price_client.py# Free 1s Binance Vision ZIP + REST klines + live 60s TWAP / PolyBolt v2
 │   │   ├── clob_ws.py         # Real-time L2 Market WebSocket (Micro-price & OFI) + User Order Reconciler
+│   │   ├── telegram_notifier.py# Non-blocking async Telegram Bot API alerts (entries, exits, settlements, halts)
 │   │   └── trader.py          # L1/L2 CLOB execution + keyless DRY_RUN fallback + CTF Auto-Redeem
 │   ├── strategies/
 │   │   ├── quant_math.py      # Logit/Sigmoid, TWAP-aware N(d2), Bayesian Log-Odds, LAS, Nov-2026 Fees, Brier-Kelly, DSR
@@ -69,6 +70,7 @@ All commands below assume your working directory is `Polymarket_BTC_Bot/`.
 | **6. Customise Entry Window / Stop-Loss on the Fly** | `run_live_bot.py --dry-run --entry-min-sec 25 --entry-max-sec 55 --stop-loss-pct 25` |
 | **7. Inspect Saved Runtime State / PnL** | `run_live_bot.py --status` |
 | **8. Clear Safety Halt After Reviewing Logs** | `run_live_bot.py --reset-halt` |
+| **9. Test Telegram `.env` Bot Token & Chat ID** | `run_live_bot.py --test-telegram` |
 
 * **Output CSV:** Every entry, exit, failure, and market settlement is logged to `data/live_trades.csv` with 34 analytical columns (`secs_to_close`, `bid`, `ask`, `spread`, `bid_size`, `ask_size`, `micro_price`, `ofi`, `btc_spot`, `btc_twap_60s`, `btc_target`, `rv_per_sqrt_sec`, `model_prob`, `meta_prob`, `net_edge`, `est_fee_usdc`, `pnl_usdc`, `cum_pnl_today_usdc`, etc.).
 

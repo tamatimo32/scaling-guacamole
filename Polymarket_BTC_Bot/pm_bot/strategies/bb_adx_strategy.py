@@ -195,7 +195,7 @@ class BbAdxStrategy(BaseStrategy):
                 kelly_f = brier_tiered_kelly_fraction(p_side, ask, rolling_brier=0.15)
                 stake = max(8.0, min(Config.QUANT_MAX_STAKE_USDC, round(500.0 * 0.25 * (kelly_f / 0.40), 2)))
             else:
-                stake = max(10.0, Config.STAKE_USDC)
+                stake = max(1.0, float(Config.STAKE_USDC))
 
             tick = book.tick_size or 0.01
             worst_buy = round_tick(ceil_to_tick(min(0.98, ask + Config.BUY_WORST_SLIPPAGE), tick), tick)
