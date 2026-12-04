@@ -59,14 +59,14 @@ All commands below assume your working directory is `Polymarket_BTC_Bot/`.
 
 | Goal | Command |
 | :--- | :--- |
-| **1. Connectivity & API Health Check** | `python run_live_bot.py --diagnose` |
-| **2. Safe Dry-Run (Classic End-of-Market Strategy)** | `python run_live_bot.py --dry-run --strategy classic` |
-| **3. Safe Dry-Run (New Quantitative PDF Strategy)** | `python run_live_bot.py --dry-run --strategy quant` |
-| **4. Real-Money LIVE Trading (Classic Baseline)** | `python run_live_bot.py --live --strategy classic --stake 10` |
-| **5. Real-Money LIVE Trading (Once Quant Strategy Is Proven)** | `python run_live_bot.py --live --strategy quant` |
-| **6. Customise Entry Window / Stop-Loss on the Fly** | `python run_live_bot.py --dry-run --entry-min-sec 25 --entry-max-sec 55 --stop-loss-pct 25` |
-| **7. Inspect Saved Runtime State / PnL** | `python run_live_bot.py --status` |
-| **8. Clear Safety Halt After Reviewing Logs** | `python run_live_bot.py --reset-halt` |
+| **1. Connectivity & API Health Check** | `run_live_bot.py --diagnose` |
+| **2. Safe Dry-Run (Classic End-of-Market Strategy)** | `run_live_bot.py --dry-run --strategy classic` |
+| **3. Safe Dry-Run (New Quantitative PDF Strategy)** | `run_live_bot.py --dry-run --strategy quant` |
+| **4. Real-Money LIVE Trading (Classic Baseline)** | `run_live_bot.py --live --strategy classic --stake 10` |
+| **5. Real-Money LIVE Trading (Once Quant Strategy Is Proven)** | `run_live_bot.py --live --strategy quant` |
+| **6. Customise Entry Window / Stop-Loss on the Fly** | `run_live_bot.py --dry-run --entry-min-sec 25 --entry-max-sec 55 --stop-loss-pct 25` |
+| **7. Inspect Saved Runtime State / PnL** | `run_live_bot.py --status` |
+| **8. Clear Safety Halt After Reviewing Logs** | `run_live_bot.py --reset-halt` |
 
 * **Output CSV:** Every entry, exit, failure, and market settlement is logged to `data/live_trades.csv` with 34 analytical columns (`secs_to_close`, `bid`, `ask`, `spread`, `bid_size`, `ask_size`, `micro_price`, `ofi`, `btc_spot`, `btc_twap_60s`, `btc_target`, `rv_per_sqrt_sec`, `model_prob`, `meta_prob`, `net_edge`, `est_fee_usdc`, `pnl_usdc`, `cum_pnl_today_usdc`, etc.).
 
@@ -76,10 +76,10 @@ All commands below assume your working directory is `Polymarket_BTC_Bot/`.
 
 | Goal | Command |
 | :--- | :--- |
-| **1. Recommended Post–Nov 21, 2026 Regime Download** *(60s TWAP + 0.05 Fee Regime)* | `python fetch_historical_data.py` |
-| **2. Quick N-Day 1-Second Download (e.g., Last 3 Days)** | `python fetch_historical_data.py --days 3` |
-| **3. Specific UTC Date Window** | `python fetch_historical_data.py --start-date 2026-11-25 --end-date 2026-12-04` |
-| **4. Record Live Sub-Second Polymarket L2 Order Books** *(Free local L2 archive)* | `python fetch_historical_data.py --record-books --duration-min 120 --interval-sec 0.5` |
+| **1. Recommended Post–Nov 21, 2026 Regime Download** *(60s TWAP + 0.05 Fee Regime)* | `fetch_historical_data.py` |
+| **2. Quick N-Day 1-Second Download (e.g., Last 3 Days)** | `fetch_historical_data.py --days 3` |
+| **3. Specific UTC Date Window** | `fetch_historical_data.py --start-date 2026-11-25 --end-date 2026-12-04` |
+| **4. Record Live Sub-Second Polymarket L2 Order Books** *(Free local L2 archive)* | `fetch_historical_data.py --record-books --duration-min 120 --interval-sec 0.5` |
 
 * **Generated CSVs in `Polymarket_BTC_Bot/data/`:**
   * `pm_markets.csv` — Closed 5m BTC contracts, UTC window timestamps, opening target $K$, resolved winner.
@@ -94,9 +94,9 @@ All commands below assume your working directory is `Polymarket_BTC_Bot/`.
 
 | Goal | Command |
 | :--- | :--- |
-| **1. Compare `classic` vs. `quant` Side-by-Side + Brier Calibration** | `python evaluate_strategy.py --strategy compare` |
-| **2. Evaluate Only Classic Strategy** | `python evaluate_strategy.py --strategy classic --half-spread 0.01` |
-| **3. Evaluate Quant Strategy with Stricter Edge & Multiple-Testing Penalty** | `python evaluate_strategy.py --strategy quant --min-net-edge 0.03 --trials 10` |
+| **1. Compare `classic` vs. `quant` Side-by-Side + Brier Calibration** | `evaluate_strategy.py --strategy compare` |
+| **2. Evaluate Only Classic Strategy** | `evaluate_strategy.py --strategy classic --half-spread 0.01` |
+| **3. Evaluate Quant Strategy with Stricter Edge & Multiple-Testing Penalty** | `evaluate_strategy.py --strategy quant --min-net-edge 0.03 --trials 10` |
 
 * **Outputs:**
   * `data/evaluation_trades_classic.csv` & `data/evaluation_trades_quant.csv`
@@ -109,7 +109,7 @@ All commands below assume your working directory is `Polymarket_BTC_Bot/`.
 Open **`pm_bot/strategies/custom_indicators.py`** and edit `evaluate_indicators(...)`:
 * It receives the causal 1-second DataFrame `btc_1s_history` (`close`, `high`, `low`, `volume`, `twap_60s`, `rv_60s_per_sqrt_sec`), `secs_to_close`, `spread`, and `ofi`.
 * Return `approved=False` to block unfavorable regimes, adjust `meta_prob` for position sizing, or pass `log_lr_adjustment` to shift log-odds.
-* Run `python evaluate_strategy.py --strategy compare` to verify whether your indicators improve out-of-sample Brier score and 2x-cost net P&L before switching `run_live_bot.py` to `--strategy quant`.
+* Run `evaluate_strategy.py --strategy compare` to verify whether your indicators improve out-of-sample Brier score and 2x-cost net P&L before switching `run_live_bot.py` to `--strategy quant`.
 
 ---
 
