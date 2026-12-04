@@ -50,6 +50,43 @@ def best_ask_and_size(levels: list[Any]) -> tuple[Optional[float], Optional[floa
     return best, total_sz
 
 
+def sweep_asks_for_usdc(
+    levels: list[Any],
+    usdc_budget: float,
+    worst_price: float,
+) -> tuple[float, float, float, float]:
+    """
+    Walk L2 ask levels in ascending price order up to `worst_price` to fill `usdc_budget`
+    (exact Polymarket CLOB FOK/FAK market-buy matching semantics).
+    Returns `(filled_shares, filled_usdc, avg_fill_price, total_avail_usdc_to_limit)`.
+    """
+    parsed: list[tuple[float, float]] = []
+    for lv in levels or []:
+        px = _level_price(lv)
+        sz = _level_size(lv)
+        if px is not None and px > 0.0 and sz > 0.0 and px <= worst_price + 1e-9:
+            parsed.append((px, sz))
+    if not parsed:
+        return 0.0, 0.0, 0.0, 0.0
+
+    parsed.sort(key=lambda item: item[0])
+    total_avail_usdc = sum(px * sz for px, sz in parsed)
+    rem_usdc = max(0.0, float(usdc_budget))
+    filled_sh = 0.0
+    spent_usdc = 0.0
+    for px, sz in parsed:
+        if rem_usdc <= 1e-9:
+            break
+        lvl_usdc = px * sz
+        take_usdc = min(rem_usdc, lvl_usdc)
+        filled_sh += take_usdc / px
+        spent_usdc += take_usdc
+        rem_usdc -= take_usdc
+
+    avg_px = (spent_usdc / filled_sh) if filled_sh > 0.0 else 0.0
+    return filled_sh, spent_usdc, avg_px, total_avail_usdc
+
+
 class MarketWsClient:
     """
     Polymarket CLOB Market WebSocket (`wss://ws-subscriptions-clob.polymarket.com/ws/market`).
@@ -266,8 +303,21 @@ class MarketWsClient:
             else:
                 new_bid = sf(best_bid, book.best_bid)
                 new_ask = sf(best_ask, book.best_ask)
-                new_bid_sz = best_bid_size if best_bid_size is not None else book.best_bid_size
-                new_ask_sz = best_ask_size if best_ask_size is not None else book.best_ask_size
+                # Only carry over top-of-book size across delta events when the quote stayed on the SAME price level;
+                # if best_bid/best_ask moved to a new price without explicit size, clear stale size from the old level.
+                if best_bid_size is not None:
+                    new_bid_sz = best_bid_size
+                elif new_bid is not None and book.best_bid is not None and abs(new_bid - book.best_bid) < 1e-9:
+                    new_bid_sz = book.best_bid_size
+                else:
+                    new_bid_sz = None
+
+                if best_ask_size is not None:
+                    new_ask_sz = best_ask_size
+                elif new_ask is not None and book.best_ask is not None and abs(new_ask - book.best_ask) < 1e-9:
+                    new_ask_sz = book.best_ask_size
+                else:
+                    new_ask_sz = None
 
             # Cont, Stoikov & Talreja Level-1 Order Flow Imbalance (OFI) step with decay
             ofi_delta = 0.0
@@ -350,14 +400,23 @@ class MarketWsClient:
                     if "best_bid" not in pc and "best_ask" not in pc:
                         continue
                     pc_targets = self._extract_targets(pc) or fallback_targets
+                    pc_bid = pc.get("best_bid")
+                    pc_ask = pc.get("best_ask")
+                    pc_side = str(pc.get("side") or "").upper()
+                    pc_px = sf(pc.get("price"))
+                    pc_sz = sf(pc.get("size"))
+                    pc_bid_sz = pc_sz if (pc_side == "BUY" and pc_px is not None and sf(pc_bid) == pc_px and (pc_sz or 0) > 0) else None
+                    pc_ask_sz = pc_sz if (pc_side == "SELL" and pc_px is not None and sf(pc_ask) == pc_px and (pc_sz or 0) > 0) else None
                     for tid in pc_targets:
                         self._upsert_book(
                             tid,
-                            pc.get("best_bid"),
-                            pc.get("best_ask"),
+                            pc_bid,
+                            pc_ask,
                             pc.get("tick_size") or ev.get("tick_size"),
                             "price_change",
                             pc.get("timestamp") or ev_ts,
+                            best_bid_size=pc_bid_sz,
+                            best_ask_size=pc_ask_sz,
                         )
             elif ev_type in {"best_bid_ask", "tick_size_change"} or ("best_bid" in ev or "best_ask" in ev):
                 targets = self._extract_targets(ev)
