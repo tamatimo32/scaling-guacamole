@@ -92,11 +92,21 @@ class BbAdxStrategy(BaseStrategy):
         yes_mid, no_mid = yes_book.midpoint, no_book.midpoint
         yes_spread, no_spread = yes_book.spread, no_book.spread
         if yes_mid is None or no_mid is None or yes_spread is None or no_spread is None:
-            _reject("missing midpoint/spread")
+            _reject(
+                f"one-sided/empty book (YES {yes_book.best_bid}/{yes_book.best_ask}, "
+                f"NO {no_book.best_bid}/{no_book.best_ask})"
+            )
             return None
 
         if btc.spot_price is None or btc.target_price is None or not btc.rv_60s_per_sqrt_sec:
-            _reject("missing BTC spot, target, or realised volatility")
+            missing_parts = []
+            if btc.spot_price is None:
+                missing_parts.append("spot")
+            if btc.target_price is None:
+                missing_parts.append("target")
+            if not btc.rv_60s_per_sqrt_sec:
+                missing_parts.append("rv60")
+            _reject(f"missing BTC {', '.join(missing_parts)}")
             return None
 
         # Extract precomputed or rolling causal multi-timeframe BB + ADX/DI values

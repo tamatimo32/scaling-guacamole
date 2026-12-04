@@ -237,20 +237,39 @@ class LiveBotEngine:
         for _ in range(Config.BOOK_WAIT_RETRIES):
             yb = self.market_ws.get_live_book(ytid)
             nb = self.market_ws.get_live_book(ntid)
-            if yb is not None and nb is not None:
+            if (
+                yb is not None
+                and yb.midpoint is not None
+                and nb is not None
+                and nb.midpoint is not None
+            ):
                 break
             time.sleep(Config.BOOK_WAIT_SLEEP_SEC)
 
         now_ts = time.time()
         used_rest_fallback = False
-        if yb is None or (now_ts - yb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC:
+        need_yes_rest = (
+            yb is None
+            or (now_ts - yb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC
+            or (yb.midpoint is None and yb.source_event != "book")
+        )
+        if need_yes_rest:
             rb = self.trader.get_live_book_rest(ytid)
             if rb is not None:
+                if yb is not None:
+                    rb.ofi_accum = yb.ofi_accum
                 yb = rb
                 used_rest_fallback = True
-        if nb is None or (now_ts - nb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC:
+        need_no_rest = (
+            nb is None
+            or (now_ts - nb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC
+            or (nb.midpoint is None and nb.source_event != "book")
+        )
+        if need_no_rest:
             rb = self.trader.get_live_book_rest(ntid)
             if rb is not None:
+                if nb is not None:
+                    rb.ofi_accum = nb.ofi_accum
                 nb = rb
                 used_rest_fallback = True
 
@@ -775,12 +794,12 @@ class LiveBotEngine:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _poll_interval(secs_left: Optional[float], has_pos: bool = False) -> float:
+    def _poll_interval(secs_left: Optional[float], has_pos: bool = False, in_window: bool = False) -> float:
         if secs_left is None:
             return Config.POLL_SECONDS
         if secs_left <= Config.FINAL_POLL_WINDOW_SEC:
             return Config.POSITION_HOT_POLL_SEC if has_pos else Config.FINAL_POLL_SECONDS
-        if secs_left <= Config.HOT_POLL_WINDOW_SEC:
+        if in_window or secs_left <= Config.HOT_POLL_WINDOW_SEC:
             return Config.POSITION_HOT_POLL_SEC if has_pos else Config.HOT_POLL_SECONDS
         return Config.POLL_SECONDS
 
@@ -855,7 +874,7 @@ class LiveBotEngine:
                     time.sleep(self._poll_interval(secs_left, has_pos=True))
                     continue
 
-                # Discover active BTC 5m markets
+                # Discover active BTC 5m markets (20s TTL cached inside GammaClient)
                 raw_markets = self.gamma.get_active_btc_5m_markets()
                 conn_errors = 0
                 now_dt = utc_now()
@@ -867,19 +886,40 @@ class LiveBotEngine:
                     time.sleep(Config.NO_MARKETS_BACKOFF_SEC)
                     continue
 
+                # Pre-subscribe nearest active & next market tokens early (~5m ahead) so L1 quotes & OFI warm up
+                sorted_mkts = sorted(markets, key=lambda m: (m["end_time"] - now_dt).total_seconds())
+                warm_tids: list[str] = []
+                all_active_tids: set[str] = set()
+                for idx, m in enumerate(sorted_mkts):
+                    yt = str(m.get("tokens", {}).get("yes", {}).get("token_id") or "")
+                    nt = str(m.get("tokens", {}).get("no", {}).get("token_id") or "")
+                    if yt:
+                        all_active_tids.add(yt)
+                    if nt:
+                        all_active_tids.add(nt)
+                    if idx < 2:
+                        if yt:
+                            warm_tids.append(yt)
+                        if nt:
+                            warm_tids.append(nt)
+                if warm_tids:
+                    self.market_ws.ensure_assets_subscribed(warm_tids)
+                    self.market_ws.prune_stale_tokens(all_active_tids)
+
                 with self._state_lock:
                     traded = set(self.state.traded_slugs)
 
+                use_quant_twap = self.strategy.name in {"quant", "bb_adx"}
                 candidates = [
-                    m for m in markets
+                    m for m in sorted_mkts
                     if m["slug"] not in traded and self.strategy.in_entry_window((m["end_time"] - now_dt).total_seconds())
                 ]
-                closest = min(markets, key=lambda m: (m["end_time"] - now_dt).total_seconds())
+                closest = sorted_mkts[0]
                 closest_secs = (closest["end_time"] - now_dt).total_seconds()
 
                 if not candidates:
                     if Config.VERBOSE and (time.time() - last_status_log) >= Config.MARKETS_LOG_INTERVAL_SEC:
-                        btc_s = self.btc_client.get_market_btc_snapshot(closest)
+                        btc_s = self.btc_client.get_market_btc_snapshot(closest, prefer_open_twap=use_quant_twap)
                         log(
                             f"Scanning {len(markets)} active BTC 5m market(s) | next={closest['slug']} "
                             f"closes_in={closest_secs:.0f}s | btc={btc_s.spot_price or 0:.2f} "
@@ -904,14 +944,13 @@ class LiveBotEngine:
                     and self._rest_fallback_streak[slug] >= Config.ENTRY_MAX_REST_FALLBACK_STREAK
                 ):
                     log(f"Skipping {slug}: WebSocket book degraded ({self._rest_fallback_streak[slug]} REST fallbacks)")
-                    time.sleep(self._poll_interval(secs_left))
+                    time.sleep(self._poll_interval(secs_left, in_window=True))
                     continue
 
                 if yb is None or nb is None:
-                    time.sleep(self._poll_interval(secs_left))
+                    time.sleep(self._poll_interval(secs_left, in_window=True))
                     continue
 
-                use_quant_twap = self.strategy.name in {"quant", "bb_adx"}
                 btc_snap = self.btc_client.get_market_btc_snapshot(target_mkt, prefer_open_twap=use_quant_twap)
                 btc_hist = (
                     self.btc_client.get_live_indicator_frame(btc_snap.spot_price)
@@ -931,12 +970,16 @@ class LiveBotEngine:
                 if decision is None:
                     if Config.VERBOSE:
                         why = reasons[0] if reasons else "filtered"
-                        log(f"Skip {slug} ({secs_left:.0f}s left): {why}")
-                    time.sleep(self._poll_interval(secs_left))
+                        now_log = time.time()
+                        prev_skip = getattr(self, "_last_skip_sig", ("", "", 0.0))
+                        if (slug, why) != (prev_skip[0], prev_skip[1]) or (now_log - prev_skip[2]) >= 5.0:
+                            log(f"Skip {slug} ({secs_left:.0f}s left): {why}")
+                            self._last_skip_sig = (slug, why, now_log)
+                    time.sleep(self._poll_interval(secs_left, in_window=True))
                     continue
 
                 self.place_entry(target_mkt, decision)
-                time.sleep(self._poll_interval(secs_left, has_pos=True))
+                time.sleep(self._poll_interval(secs_left, has_pos=True, in_window=True))
 
         except KeyboardInterrupt:
             log("Interrupted by user; shutting down cleanly.")
