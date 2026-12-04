@@ -84,4 +84,8 @@ def create_strategy(name: Optional[str] = None) -> BaseStrategy:
         from pm_bot.strategies.quant_pdf_strategy import QuantPdfStrategy
 
         return QuantPdfStrategy()
-    raise ValueError(f"Unknown strategy {key!r}. Valid choices: 'classic' or 'quant'.")
+    if key in {"bb_adx", "indicators", "dmi_bb"}:
+        from pm_bot.strategies.bb_adx_strategy import BbAdxStrategy
+
+        return BbAdxStrategy()
+    raise ValueError(f"Unknown strategy {key!r}. Valid choices: 'classic', 'quant', or 'bb_adx'.")

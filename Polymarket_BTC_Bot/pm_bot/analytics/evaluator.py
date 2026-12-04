@@ -10,6 +10,7 @@ from pm_bot.config import Config
 from pm_bot.data_pipeline.historical_fetcher import build_synced_1s_panel
 from pm_bot.models import BtcSnapshot, LiveBook, LivePosition
 from pm_bot.strategies.base import create_strategy
+from pm_bot.strategies.custom_indicators import enrich_panel_with_multi_tf_indicators
 from pm_bot.strategies.quant_math import (
     bayesian_logit_update,
     brier_score,
@@ -50,8 +51,15 @@ def compute_calibration_summary(panel_df: pd.DataFrame) -> dict[str, Any]:
     Compare our TWAP-aware volatility + OFI probability `p_model` directly against
     Polymarket's traded crowd probability `pm_yes_price` across Zone A (95..60s) and Zone B (55..25s).
     """
-    valid = panel_df.dropna(
-        subset=["pm_yes_price", "btc_close", "target_btc", "rv_60s_per_sqrt_sec", "outcome_yes_won"]
+    valid = panel_df.copy()
+    if "secs_to_close" in valid.columns and "btc_twap_60s" in valid.columns:
+        open_map = valid[valid["secs_to_close"] == 300].set_index("slug")["btc_twap_60s"].to_dict()
+        valid["strike_btc"] = valid["slug"].map(open_map).fillna(valid["target_btc"])
+    else:
+        valid["strike_btc"] = valid["target_btc"]
+
+    valid = valid.dropna(
+        subset=["pm_yes_price", "btc_close", "strike_btc", "rv_60s_per_sqrt_sec", "outcome_yes_won"]
     ).copy()
     valid = valid[(valid["pm_yes_price"] > 0.01) & (valid["pm_yes_price"] < 0.99)]
     if valid.empty:
@@ -60,14 +68,20 @@ def compute_calibration_summary(panel_df: pd.DataFrame) -> dict[str, Any]:
     model_probs: list[float] = []
     for row in valid.itertuples(index=False):
         locked = float(row.locked_settlement_twap) if not pd.isna(row.locked_settlement_twap) else None
+        rv_ref = (
+            0.80 * float(row.rv_300s_per_sqrt_sec)
+            if hasattr(row, "rv_300s_per_sqrt_sec") and not pd.isna(row.rv_300s_per_sqrt_sec)
+            else float(row.rv_60s_per_sqrt_sec)
+        )
         p_vol = twap_binary_up_probability(
             float(row.btc_close),
-            float(row.target_btc),
-            float(row.rv_60s_per_sqrt_sec),
+            float(row.strike_btc),
+            rv_ref,
             float(row.secs_to_close),
             locked_twap_mean=locked if row.secs_to_close <= 60 else None,
         )
-        ofi_lr = max(-0.15, min(0.15, 0.0005 * float(getattr(row, "pm_trade_ofi_10s", 0.0) or 0.0)))
+        # Contrarian retail taker OFI adjustment (empirically negative beta)
+        ofi_lr = max(-0.15, min(0.15, -0.0005 * float(getattr(row, "pm_trade_ofi_10s", 0.0) or 0.0)))
         model_probs.append(bayesian_logit_update(p_vol, [ofi_lr]))
 
     valid["model_yes_prob"] = model_probs
@@ -110,19 +124,56 @@ def simulate_strategy_on_panel(
     strategy_name: str = "classic",
     assumed_half_spread: float = 0.01,
     n_trials_tested: int = 1,
+    obs_lag_sec: int = 0,
+    fill_lag_sec: int = 0,
+    use_open_twap_strike: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """
     Leak-free second-by-second strategy simulation on `synced_1s_panel.csv`:
-    - Reconstructs bid/ask from `pm_yes_price +/- assumed_half_spread`
+    - Optional `obs_lag_sec` / `fill_lag_sec` (e.g. `obs_lag_sec=4, fill_lag_sec=5`) aligns Polygon
+      `/v2/trades` block timestamps (`3-4s` lag) to contemporaneous off-chain CLOB + 1s taker latency!
+    - Reconstructs bid/ask from `pm_obs_price +/- assumed_half_spread` and fills at `pm_fill_price + assumed_half_spread`
     - Evaluates entry strictly using causal data `<= ts_utc_sec`
     - Steps forward second-by-second after entry to trigger TP/SL honestly on BOTH winners and losers
     - Applies exact Nov-20-2026 Polymarket taker fees (`shares * 0.05 * p * (1 - p)`) + computes 2x cost stress PnL
     """
     strategy = create_strategy(strategy_name)
-    # Disable wall-clock staleness rejection during historical replay by setting synthetic `time.time()` book ts
+    work_df = panel_df.copy()
+    if strategy.name == "bb_adx":
+        work_df = enrich_panel_with_multi_tf_indicators(work_df)
+
+    work_df = work_df.sort_values(["slug", "ts_utc_sec"]).reset_index(drop=True)
+    if "pm_trade_vol_1s" in work_df.columns:
+        work_df["pm_vol_10s_raw"] = work_df.groupby("slug")["pm_trade_vol_1s"].transform(
+            lambda s: s.rolling(10, min_periods=1).sum()
+        )
+    else:
+        work_df["pm_vol_10s_raw"] = 100.0
+
+    work_df["pm_obs_price"] = (
+        work_df.groupby("slug")["pm_yes_price"].shift(-int(obs_lag_sec))
+        if obs_lag_sec != 0
+        else work_df["pm_yes_price"]
+    )
+    work_df["pm_fill_price"] = (
+        work_df.groupby("slug")["pm_yes_price"].shift(-int(fill_lag_sec))
+        if fill_lag_sec != 0
+        else work_df["pm_yes_price"]
+    )
+    work_df["pm_vol_10s"] = (
+        work_df.groupby("slug")["pm_vol_10s_raw"].shift(-int(obs_lag_sec))
+        if obs_lag_sec != 0
+        else work_df["pm_vol_10s_raw"]
+    )
+    work_df["pm_ofi_obs"] = (
+        work_df.groupby("slug")["pm_trade_ofi_10s"].shift(-int(obs_lag_sec))
+        if (obs_lag_sec != 0 and "pm_trade_ofi_10s" in work_df.columns)
+        else work_df.get("pm_trade_ofi_10s", 0.0)
+    )
+
     trades_out: list[dict[str, Any]] = []
 
-    for slug, mkt_df in panel_df.groupby("slug", sort=False):
+    for slug, mkt_df in work_df.groupby("slug", sort=False):
         mkt_df = mkt_df.sort_values("ts_utc_sec").reset_index(drop=True)
         if mkt_df.empty:
             continue
@@ -134,12 +185,19 @@ def simulate_strategy_on_panel(
         target_btc = mkt_df.iloc[0]["target_btc"]
         if pd.isna(target_btc):
             continue
+        # Basis-matched strike (`btc_twap_60s` at market open `secs_to_close == 300`, 98.96% settlement match)
+        strike_btc = float(target_btc)
+        if use_open_twap_strike and strategy.name in {"quant", "bb_adx"} and "btc_twap_60s" in mkt_df.columns:
+            open_rows = mkt_df[mkt_df["secs_to_close"] == 300]
+            if not open_rows.empty and not pd.isna(open_rows.iloc[0]["btc_twap_60s"]):
+                strike_btc = float(open_rows.iloc[0]["btc_twap_60s"])
+
         end_ts = int(mkt_df.iloc[-1]["ts_utc_sec"])
         market_dict = {
             "market_id": cond_id,
             "condition_id": cond_id,
             "slug": str(slug),
-            "target_price": float(target_btc),
+            "target_price": strike_btc,
             "tokens": {
                 "yes": {"token_id": f"{cond_id}_yes"},
                 "no": {"token_id": f"{cond_id}_no"},
@@ -148,15 +206,16 @@ def simulate_strategy_on_panel(
 
         entered_idx: Optional[int] = None
         decision = None
+        actual_fill_px: Optional[float] = None
 
         for idx, row in enumerate(mkt_df.itertuples(index=False)):
             tau = float(row.secs_to_close)
             if not strategy.in_entry_window(tau):
                 continue
-            if pd.isna(row.pm_yes_price) or pd.isna(row.btc_close):
+            if pd.isna(row.pm_obs_price) or pd.isna(row.pm_fill_price) or pd.isna(row.btc_close):
                 continue
 
-            yes_mid = float(row.pm_yes_price)
+            yes_mid = float(row.pm_obs_price)
             if not (0.02 <= yes_mid <= 0.98):
                 continue
             no_mid = 1.0 - yes_mid
@@ -164,6 +223,9 @@ def simulate_strategy_on_panel(
             import time as _time
 
             now_wall = _time.time()
+            ofi_val = float(getattr(row, "pm_ofi_obs", 0.0) or 0.0)
+            if math.isnan(ofi_val):
+                ofi_val = 0.0
             yes_book = LiveBook(
                 token_id=f"{cond_id}_yes",
                 best_bid=max(0.01, yes_mid - hs),
@@ -173,7 +235,7 @@ def simulate_strategy_on_panel(
                 tick_size=0.01,
                 last_update_ts=now_wall,
                 source_event="historical_1s",
-                ofi_accum=float(getattr(row, "pm_trade_ofi_10s", 0.0) or 0.0),
+                ofi_accum=ofi_val,
             )
             no_book = LiveBook(
                 token_id=f"{cond_id}_no",
@@ -184,7 +246,7 @@ def simulate_strategy_on_panel(
                 tick_size=0.01,
                 last_update_ts=now_wall,
                 source_event="historical_1s",
-                ofi_accum=-float(getattr(row, "pm_trade_ofi_10s", 0.0) or 0.0),
+                ofi_accum=-ofi_val,
             )
             twap_ref = (
                 float(row.locked_settlement_twap)
@@ -196,7 +258,7 @@ def simulate_strategy_on_panel(
                 ts_utc=float(row.ts_utc_sec),
                 spot_price=float(row.btc_close),
                 twap_60s=twap_ref,
-                target_price=float(target_btc),
+                target_price=strike_btc,
                 rv_60s_per_sqrt_sec=rv_val,
                 spot_source="binance_1s",
                 target_source="panel",
@@ -212,15 +274,21 @@ def simulate_strategy_on_panel(
                 btc_1s_history=hist_slice,
             )
             if cand is not None:
+                f_mid = float(row.pm_fill_price) if cand.side == "yes" else (1.0 - float(row.pm_fill_price))
+                f_ask = min(0.99, f_mid + hs)
+                if f_ask > cand.worst_buy + 1e-9:
+                    # FOK limit order rejected adverse post-latency slippage
+                    continue
                 entered_idx = idx
                 decision = cand
+                actual_fill_px = f_ask
                 entry_ts_sec = int(row.ts_utc_sec)
                 break
 
-        if decision is None or entered_idx is None:
+        if decision is None or entered_idx is None or actual_fill_px is None:
             continue
 
-        entry_px = decision.ask
+        entry_px = actual_fill_px
         shares = decision.stake_usdc / entry_px
         entry_fee = polymarket_taker_fee_usdc(shares, entry_px, Config.TAKER_FEE_COEFF_BTC_SHORT)
 

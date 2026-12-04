@@ -79,3 +79,54 @@ def test_quant_pdf_strategy_fades_overpriced_crowd_odds(monkeypatch):
     assert dec is not None
     assert dec.side == "no"  # Contrarian mathematical fade against overpriced YES!
     assert dec.net_edge is not None and dec.net_edge > 0.15
+
+
+def test_bb_adx_strategy_and_wilder_dmi_causal_bars(monkeypatch):
+    import pandas as pd
+    from pm_bot.strategies.custom_indicators import compute_wilder_dmi_and_bb_bars, evaluate_indicators
+
+    # Contrarian OFI check: aggressive retail buying on OTHER side (ofi < 0 for our side) yields positive log-LR
+    app_fade = evaluate_indicators(
+        proposed_side="yes",
+        secs_to_close=65.0,
+        btc_spot=55_050.0,
+        btc_twap_60s=55_045.0,
+        btc_target=55_000.0,
+        rv_per_sqrt_sec=0.00015,
+        spread=0.02,
+        ofi=-120.0,
+        ofi_vol_10s=150.0,
+    )
+    assert app_fade.approved is True
+    assert app_fade.log_lr_adjustment > 0.0
+
+    # Causal Wilder DMI + Bollinger bar check (aligned on exact 60s UTC boundary 1764800040)
+    ts = list(range(1764800040, 1764800040 + 60 * 35))
+    closes = [55_000.0 + 1.2 * (i // 60) + (3.0 if i % 2 == 0 else -1.0) for i in range(len(ts))]
+    sec_df = pd.DataFrame({"ts_utc_sec": ts, "btc_close": closes})
+    bars = compute_wilder_dmi_and_bb_bars(sec_df, 60, adx_len=10, bb_len=12, prefix="tf1m_")
+    assert not bars.empty
+    assert bars["tf1m_adx"].dropna().iloc[-1] > 0.0
+    assert bars["avail_ts"].iloc[0] == 1764800100  # Strictly after 60s bar completion
+
+    # BbAdxStrategy end-to-end entry check in Zone A [50..95s]
+    strat = create_strategy("bb_adx")
+    now = time.time()
+    market = {
+        "slug": "btc-updown-5m-1764800300",
+        "condition_id": "0x777",
+        "tokens": {"yes": {"token_id": "t_yes"}, "no": {"token_id": "t_no"}},
+    }
+    yes_book = LiveBook("t_yes", best_bid=0.60, best_ask=0.62, best_bid_size=80.0, best_ask_size=80.0, last_update_ts=now)
+    no_book = LiveBook("t_no", best_bid=0.36, best_ask=0.38, best_bid_size=80.0, best_ask_size=80.0, last_update_ts=now)
+    btc = BtcSnapshot(
+        ts_utc=now,
+        spot_price=55_055.0,
+        twap_60s=55_050.0,
+        target_price=55_000.0,
+        rv_60s_per_sqrt_sec=0.00012,
+    )
+    dec = strat.evaluate_entry(market, yes_book, no_book, btc, secs_to_close=75.0)
+    assert dec is not None
+    assert dec.side == "yes"
+    assert dec.net_edge is not None and dec.net_edge >= 0.05

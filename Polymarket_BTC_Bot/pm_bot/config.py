@@ -68,12 +68,17 @@ class Config:
     MIN_BTC_PRICE_DIFF: float = _env_float("MIN_BTC_PRICE_DIFF", 20.0)
     STAKE_USDC: float = _env_float("STAKE_USDC", 10.0)
 
-    # Quantitative strategy parameters (used when ACTIVE_STRATEGY == "quant")
+    # Quantitative strategy parameters (used when ACTIVE_STRATEGY == "quant" or "bb_adx")
     QUANT_MIN_NET_EDGE: float = _env_float("QUANT_MIN_NET_EDGE", 0.025)
     QUANT_META_THRESHOLD: float = _env_float("QUANT_META_THRESHOLD", 0.55)
     QUANT_USE_KELLY_SIZING: bool = _env_bool("QUANT_USE_KELLY_SIZING", True)
     QUANT_MAX_STAKE_USDC: float = _env_float("QUANT_MAX_STAKE_USDC", 50.0)
     QUANT_ROLLING_BRIER: float = _env_float("QUANT_ROLLING_BRIER", 0.20)
+    BB_ADX_MIN_SEC: float = _env_float("BB_ADX_MIN_SEC", 50.0)
+    BB_ADX_MAX_SEC: float = _env_float("BB_ADX_MAX_SEC", 95.0)
+    BB_ADX_MIN_PRICE: float = _env_float("BB_ADX_MIN_PRICE", 0.25)
+    BB_ADX_MAX_PRICE: float = _env_float("BB_ADX_MAX_PRICE", 0.75)
+    BB_ADX_MIN_NET_EDGE: float = _env_float("BB_ADX_MIN_NET_EDGE", 0.05)
 
     # Exit controls
     TAKE_PROFIT_PCT_ENABLED: bool = _env_bool("TAKE_PROFIT_PCT_ENABLED", False)
