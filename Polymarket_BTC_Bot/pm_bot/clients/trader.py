@@ -16,7 +16,7 @@ except ImportError:
     BalanceAllowanceParams = None
     TradeParams = None
 
-from pm_bot.clients.clob_ws import best_ask_and_size, best_bid_and_size
+from pm_bot.clients.clob_ws import best_ask_and_size, best_bid_and_size, sweep_asks_for_usdc
 from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
 from pm_bot.config import Config
 from pm_bot.models import LiveBook
@@ -108,6 +108,54 @@ class Trader:
             )
         except Exception:
             return None
+
+    def simulate_fok_buy_rest(
+        self,
+        token_id: str,
+        stake_usdc: float,
+        worst_price: float,
+        *,
+        fallback_ask: float,
+        fallback_ask_size: Optional[float] = None,
+        allow_fak: bool = False,
+    ) -> tuple[bool, float, float, float, str]:
+        """
+        Simulate a Polymarket FOK/FAK market buy against the live L2 REST order book
+        across `[best_ask .. worst_price]`.
+        Returns `(filled_ok, filled_shares, filled_usdc, avg_fill_price, note)`.
+        """
+        try:
+            ob = self.client.get_order_book(str(token_id))
+            asks = getattr(ob, "asks", None) if ob is not None else None
+            if asks is not None:
+                sh, spent, avg_px, avail_usdc = sweep_asks_for_usdc(asks, stake_usdc, worst_price)
+                if spent + 1e-6 >= stake_usdc and sh > 0.0:
+                    return True, sh, spent, avg_px, f"simulated_l2_fill(vwap={avg_px:.4f})"
+                if allow_fak and sh > 0.0:
+                    return True, sh, spent, avg_px, f"simulated_l2_fak_partial(vwap={avg_px:.4f})"
+                return (
+                    False,
+                    0.0,
+                    0.0,
+                    fallback_ask,
+                    f"insufficient L2 ask depth <={worst_price:.3f} ({avail_usdc:.2f}/{stake_usdc:.2f} USDC)",
+                )
+        except Exception:
+            pass
+
+        # Fallback if REST L2 book call is unavailable (e.g. offline test)
+        est_shares = stake_usdc / max(fallback_ask, 1e-6)
+        avail = fallback_ask_size if (fallback_ask_size is not None and fallback_ask_size > 0.0) else est_shares
+        if avail + 1e-9 < est_shares and not allow_fak:
+            return (
+                False,
+                0.0,
+                0.0,
+                fallback_ask,
+                f"insufficient top ask size ({avail:.2f}/{est_shares:.2f} shares)",
+            )
+        filled_sh = min(est_shares, avail) if allow_fak else est_shares
+        return True, filled_sh, filled_sh * fallback_ask, fallback_ask, "simulated_fill"
 
     def get_live_book_synthetic(self, token_id: str) -> Optional[LiveBook]:
         """DRY_RUN-only fallback from last trade price when an order book is empty."""

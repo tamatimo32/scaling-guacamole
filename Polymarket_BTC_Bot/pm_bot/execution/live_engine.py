@@ -299,28 +299,40 @@ class LiveBotEngine:
                 return False
 
         if Config.DRY_RUN:
-            avail = d.ask_size if (d.ask_size is not None and d.ask_size >= 0) else d.est_shares
-            if avail + 1e-9 < d.est_shares and not Config.ENTRY_FOK_THEN_FAK:
-                self._write_decision_csv("ENTRY_FAIL", market, d, status="dry_run_fok_unfilled", note="insufficient ask size")
+            ok_fill, filled_sh, filled_usdc, avg_px, fill_note = self.trader.simulate_fok_buy_rest(
+                d.token_id,
+                d.stake_usdc,
+                d.worst_buy,
+                fallback_ask=d.ask,
+                fallback_ask_size=d.ask_size,
+                allow_fak=Config.ENTRY_FOK_THEN_FAK,
+            )
+            if not ok_fill:
+                log(
+                    f"[DRY_RUN] ENTRY_FAIL {slug} | strat={d.strategy_name} side={d.side.upper()} "
+                    f"ask={d.ask:.3f} worst={d.worst_buy:.3f}: {fill_note}"
+                )
+                self._write_decision_csv("ENTRY_FAIL", market, d, status="dry_run_fok_unfilled", note=fill_note)
                 self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
                 return False
-            filled_sh = min(d.est_shares, avail) if Config.ENTRY_FOK_THEN_FAK else d.est_shares
-            filled_usdc = filled_sh * d.ask
             oid = f"DRY-{int(time.time() * 1000)}"
-            pos = self._build_position_from_fill(market, d, oid, "dry_run_filled", filled_sh, filled_usdc, d.ask)
+            pos = self._build_position_from_fill(market, d, oid, "dry_run_filled", filled_sh, filled_usdc, avg_px)
             self.set_position(pos)
             self.add_traded_slug(slug)
             self._write_decision_csv(
                 "ENTRY", market, d, order_id=oid, matched_shares=filled_sh, usdc_amount=filled_usdc,
-                status="dry_run_filled", note="simulated_fill"
+                status="dry_run_filled", note=fill_note
             )
-            log(f"[DRY_RUN] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} @ {d.ask:.3f} shares={filled_sh:.2f}")
+            log(
+                f"[DRY_RUN] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} "
+                f"@ {avg_px:.3f} (ask={d.ask:.3f}) shares={filled_sh:.2f} edge={d.net_edge or 0:+.3f}"
+            )
             self.telegram.notify_entry(
                 mode="DRY_RUN",
                 slug=slug,
                 strategy=d.strategy_name,
                 side=d.side,
-                price=d.ask,
+                price=avg_px,
                 shares=filled_sh,
                 usdc_spent=filled_usdc,
                 secs_left=d.secs_to_close,
@@ -345,6 +357,7 @@ class LiveBotEngine:
                 if attempt + 1 < Config.ENTRY_API_MAX_RETRIES:
                     time.sleep(min(Config.ENTRY_API_RETRY_BASE_SEC * (2 ** attempt), Config.ENTRY_API_RETRY_MAX_SEC))
                     continue
+                log(f"[LIVE] ENTRY_FAIL {slug} | side={d.side.upper()} error: {e}")
                 self._write_decision_csv("ENTRY_FAIL", market, d, status="error", note=str(e))
                 self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
                 return False
@@ -353,11 +366,13 @@ class LiveBotEngine:
             try:
                 resp = self.trader.buy_market(d.token_id, d.stake_usdc, d.worst_buy, OrderType.FAK)
             except Exception as e:
+                log(f"[LIVE] ENTRY_FAIL {slug} | side={d.side.upper()} FAK error: {e}")
                 self._write_decision_csv("ENTRY_FAIL", market, d, status="fak_error", note=str(e))
                 self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
                 return False
 
         if not resp or not resp.get("success") or not resp.get("orderID"):
+            log(f"[LIVE] ENTRY_FAIL {slug} | side={d.side.upper()} rejected: {resp}")
             self._write_decision_csv("ENTRY_FAIL", market, d, status="rejected", note=json.dumps(resp or {}))
             self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
             return False
@@ -499,10 +514,11 @@ class LiveBotEngine:
                     shares = max(Config.MIN_EXIT_SHARES, bal_sh - 1e-6)
 
         worst_sell = round_tick(floor_to_tick(max(0.01, exit_bid - Config.SELL_WORST_SLIPPAGE), tick), tick)
+        end_dt = parse_iso(pos.market_end_iso)
         btc_snap = self.btc_client.get_market_btc_snapshot(
-            {"start_time": parse_iso(pos.market_end_iso) - timedelta(seconds=300), "target_price": pos.target_price}
+            {"start_time": end_dt - timedelta(seconds=300), "end_time": end_dt, "target_price": pos.target_price}
         )
-        secs_left = (parse_iso(pos.market_end_iso) - utc_now()).total_seconds()
+        secs_left = (end_dt - utc_now()).total_seconds()
 
         if Config.DRY_RUN:
             exit_fee = polymarket_taker_fee_usdc(shares, exit_bid, Config.TAKER_FEE_COEFF_BTC_SHORT)
@@ -619,8 +635,9 @@ class LiveBotEngine:
         parsed = parse_gamma_btc_market(raw_mkt) if raw_mkt else None
         winning = parsed["winning"] if (parsed and parsed.get("winning") in {"yes", "no"}) else ""
 
+        end_dt = parse_iso(pos.market_end_iso)
         btc_snap = self.btc_client.get_market_btc_snapshot(
-            {"start_time": parse_iso(pos.market_end_iso) - timedelta(seconds=300), "target_price": pos.target_price}
+            {"start_time": end_dt - timedelta(seconds=300), "end_time": end_dt, "target_price": pos.target_price}
         )
         settle_btc = btc_snap.twap_60s if btc_snap.twap_60s is not None else btc_snap.spot_price
         pnl_src = "gamma_winner"
@@ -865,7 +882,7 @@ class LiveBotEngine:
                         book = self.trader.get_live_book_rest(pos.token_id)
                     if book is not None:
                         btc_snap = self.btc_client.get_market_btc_snapshot(
-                            {"start_time": end_dt - timedelta(seconds=300), "target_price": pos.target_price}
+                            {"start_time": end_dt - timedelta(seconds=300), "end_time": end_dt, "target_price": pos.target_price}
                         )
                         sig = self.strategy.evaluate_exit(pos, book, btc_snap, secs_left)
                         if sig is not None:

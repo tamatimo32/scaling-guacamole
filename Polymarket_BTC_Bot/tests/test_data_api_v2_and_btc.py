@@ -205,3 +205,42 @@ def test_market_ws_price_change_and_tick_size_change_guard():
     assert b1.last_update_ts > 0.0
 
 
+def test_stale_opening_ask_size_cleared_on_price_level_move_and_l2_sweep():
+    from pm_bot.clients.clob_ws import MarketWsClient, sweep_asks_for_usdc
+
+    ws = MarketWsClient()
+    # Initial opening book 5 minutes early has tiny 5-share quote at $0.99
+    ws._handle_msg({
+        "event_type": "book",
+        "asset_id": "tok_yes",
+        "bids": [{"price": "0.01", "size": "5"}],
+        "asks": [{"price": "0.99", "size": "5"}],
+        "timestamp": "1796405100",
+    })
+    assert ws.get_live_book("tok_yes").best_ask_size == 5.0
+
+    # Later `price_change` moves best_ask to $0.48 without explicit level size:
+    # stale 5.0 size from $0.99 must NOT carry over to $0.48!
+    ws._handle_msg({
+        "event_type": "price_change",
+        "price_changes": [{"asset_id": "tok_yes", "best_bid": "0.47", "best_ask": "0.48"}],
+        "timestamp": "1796405310",
+    })
+    b = ws.get_live_book("tok_yes")
+    assert b.best_ask == 0.48
+    assert b.best_ask_size is None
+
+    # Multi-level L2 FOK sweep up to worst_price=0.50 fills $10 cleanly even when level-1 ($0.48) only has 10 shares ($4.80)
+    asks = [
+        {"price": "0.48", "size": "10"},
+        {"price": "0.49", "size": "150"},
+        {"price": "0.52", "size": "500"},
+    ]
+    sh, spent, avg_px, avail = sweep_asks_for_usdc(asks, usdc_budget=10.0, worst_price=0.50)
+    assert abs(spent - 10.0) < 1e-9
+    assert sh > 20.5  # 10 sh @ 0.48 ($4.80) + 10.6122 sh @ 0.49 ($5.20)
+    assert 0.48 < avg_px < 0.49
+    assert abs(avail - (10 * 0.48 + 150 * 0.49)) < 1e-6
+
+
+
