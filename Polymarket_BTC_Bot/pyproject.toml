@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polymarket-btc-bot"
+version = "2.0.0"
+description = "Polymarket BTC 5-Min Live Trading Bot, 1s Historical Data Fetcher (Data API v2), and Quantitative Evaluator"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31.0",
+    "pandas>=2.1.0",
+    "numpy>=1.26.0",
+    "python-dateutil>=2.8.2",
+    "python-dotenv>=1.0.1",
+    "websocket-client>=1.7.0",
+    "py-clob-client>=0.18.0",
+    "tqdm>=4.66.0",
+    "colorama>=0.4.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+redeem = [
+    "poly-web3",
+    "py-builder-relayer-client",
+    "py-builder-signing-sdk",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pm_bot*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

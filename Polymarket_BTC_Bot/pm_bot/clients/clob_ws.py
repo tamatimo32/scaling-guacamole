@@ -1,0 +1,510 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+from typing import Any, Callable, Optional
+import websocket
+
+try:
+    from websocket import WebSocketTimeoutException
+except ImportError:
+    WebSocketTimeoutException = getattr(websocket, "WebSocketTimeoutException", TimeoutError)
+
+from pm_bot.config import Config
+from pm_bot.models import LiveBook, PendingOrder
+from pm_bot.utils import audit, normalize_epoch_sec, sf
+
+
+def _level_price(level: Any) -> Optional[float]:
+    if isinstance(level, dict):
+        return sf(level.get("price") or level.get("p"))
+    if isinstance(level, (list, tuple)) and level:
+        return sf(level[0])
+    return sf(getattr(level, "price", None))
+
+
+def _level_size(level: Any) -> float:
+    if isinstance(level, dict):
+        return sf(level.get("size") or level.get("s"), 0.0) or 0.0
+    if isinstance(level, (list, tuple)) and len(level) >= 2:
+        return sf(level[1], 0.0) or 0.0
+    return sf(getattr(level, "size", None), 0.0) or 0.0
+
+
+def best_bid_and_size(levels: list[Any]) -> tuple[Optional[float], Optional[float]]:
+    prices = [p for p in (_level_price(x) for x in levels) if p is not None]
+    if not prices:
+        return None, None
+    best = max(prices)
+    total_sz = sum(_level_size(x) for x in levels if _level_price(x) is not None and abs(_level_price(x) - best) < 1e-9)
+    return best, total_sz
+
+
+def best_ask_and_size(levels: list[Any]) -> tuple[Optional[float], Optional[float]]:
+    prices = [p for p in (_level_price(x) for x in levels) if p is not None]
+    if not prices:
+        return None, None
+    best = min(prices)
+    total_sz = sum(_level_size(x) for x in levels if _level_price(x) is not None and abs(_level_price(x) - best) < 1e-9)
+    return best, total_sz
+
+
+class MarketWsClient:
+    """
+    Polymarket CLOB Market WebSocket (`wss://ws-subscriptions-clob.polymarket.com/ws/market`).
+    Maintains real-time top-of-book, sizes, micro-price, and decaying Order Flow Imbalance (OFI).
+    """
+
+    def __init__(self, on_book_callback: Optional[Callable[[LiveBook], None]] = None) -> None:
+        self.ws: Any = None
+        self.ws_thread: Optional[threading.Thread] = None
+        self.heartbeat_thread: Optional[threading.Thread] = None
+        self.stop_event = threading.Event()
+        self.ws_lock = threading.Lock()
+
+        self.subscribed_token_ids: set[str] = set()
+        self.books: dict[str, LiveBook] = {}
+        self.last_msg_ts: float = 0.0
+        self.last_book_ts: float = 0.0
+        self.last_stale_action_ts: float = 0.0
+        self.stale_resubscribe_count: int = 0
+        self.on_book_callback = on_book_callback
+
+    def start(self) -> None:
+        self.ws_thread = threading.Thread(target=self._run_ws, daemon=True)
+        self.ws_thread.start()
+        self.heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self.heartbeat_thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        try:
+            if self.ws:
+                self.ws.close()
+        except Exception:
+            pass
+
+    def get_live_book(self, token_id: str) -> Optional[LiveBook]:
+        with self.ws_lock:
+            b = self.books.get(str(token_id))
+            if b is None:
+                return None
+            return LiveBook(
+                token_id=b.token_id,
+                best_bid=b.best_bid,
+                best_ask=b.best_ask,
+                best_bid_size=b.best_bid_size,
+                best_ask_size=b.best_ask_size,
+                tick_size=b.tick_size,
+                last_update_ts=b.last_update_ts,
+                source_event=b.source_event,
+                ofi_accum=b.ofi_accum,
+                prev_bid=b.prev_bid,
+                prev_ask=b.prev_ask,
+                prev_bid_size=b.prev_bid_size,
+                prev_ask_size=b.prev_ask_size,
+            )
+
+    def ensure_assets_subscribed(self, token_ids: list[str]) -> None:
+        wanted = {str(t) for t in token_ids if t}
+        if not wanted:
+            return
+        with self.ws_lock:
+            if self.ws is None:
+                self.subscribed_token_ids |= wanted
+                return
+            missing = sorted(wanted - self.subscribed_token_ids)
+            if not missing:
+                return
+            payload = {
+                "assets_ids": missing,
+                "type": "market",
+                "custom_feature_enabled": True,
+            }
+            try:
+                self.ws.send(json.dumps(payload))
+                self.subscribed_token_ids |= set(missing)
+                audit("market_ws_subscribe", token_ids=missing)
+            except Exception as e:
+                audit("market_ws_subscribe_error", token_ids=missing, error=str(e))
+
+    def _initial_payload(self) -> dict[str, Any]:
+        return {
+            "assets_ids": sorted(self.subscribed_token_ids),
+            "type": "market",
+            "custom_feature_enabled": True,
+        }
+
+    def _run_ws(self) -> None:
+        attempt = 0
+        while not self.stop_event.is_set():
+            try:
+                payload = self._initial_payload()
+                if not payload["assets_ids"]:
+                    time.sleep(0.5)
+                    continue
+                with self.ws_lock:
+                    self.ws = websocket.create_connection(
+                        Config.WS_URL_MARKET, timeout=Config.WS_RECV_TIMEOUT_SEC
+                    )
+                    self.ws.settimeout(Config.WS_RECV_TIMEOUT_SEC)
+                    self.ws.send(json.dumps(payload))
+                attempt = 0
+                self.last_msg_ts = time.time()
+                self.last_book_ts = 0.0
+                self.stale_resubscribe_count = 0
+                audit("market_ws_connected", token_ids=payload["assets_ids"])
+
+                while not self.stop_event.is_set():
+                    try:
+                        raw = self.ws.recv()
+                    except WebSocketTimeoutException:
+                        self._watchdog_recover_if_stale()
+                        continue
+                    self.last_msg_ts = time.time()
+                    if raw == "PONG":
+                        continue
+                    if raw == "PING":
+                        with self.ws_lock:
+                            if self.ws:
+                                self.ws.send("PONG")
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        continue
+                    self._handle_msg(msg)
+            except Exception as e:
+                with self.ws_lock:
+                    try:
+                        if self.ws:
+                            self.ws.close()
+                    except Exception:
+                        pass
+                    self.ws = None
+                attempt += 1
+                delay = min(Config.WS_RECONNECT_INITIAL_SEC * (2 ** min(attempt - 1, 5)), Config.WS_RECONNECT_MAX_SEC)
+                audit("market_ws_error", error=str(e), delay_sec=delay)
+                time.sleep(delay)
+
+    def _heartbeat_loop(self) -> None:
+        while not self.stop_event.is_set():
+            time.sleep(Config.WS_PING_INTERVAL_SEC)
+            try:
+                with self.ws_lock:
+                    if self.ws:
+                        self.ws.send("PING")
+            except Exception:
+                pass
+
+    def _watchdog_recover_if_stale(self) -> None:
+        if not self.subscribed_token_ids:
+            return
+        now_ts = time.time()
+        anchor = self.last_book_ts if self.last_book_ts > 0 else self.last_msg_ts
+        if anchor <= 0 or (now_ts - anchor) < Config.MARKET_WS_STALE_BOOK_SEC:
+            return
+        if (now_ts - self.last_stale_action_ts) < Config.MARKET_WS_STALE_RESUBSCRIBE_SEC:
+            return
+        self.last_stale_action_ts = now_ts
+        with self.ws_lock:
+            if self.ws:
+                self.ws.send(json.dumps(self._initial_payload()))
+        self.stale_resubscribe_count += 1
+        if self.stale_resubscribe_count >= Config.MARKET_WS_MAX_STALE_RESUBS:
+            raise RuntimeError("Market WS stale watchdog triggered reconnect")
+
+    @staticmethod
+    def _extract_targets(ev: dict[str, Any]) -> list[str]:
+        out: list[str] = []
+        for k in ("asset_id", "assetId", "token_id", "tokenId"):
+            v = ev.get(k)
+            if v:
+                out.append(str(v))
+        aids = ev.get("assets_ids")
+        if isinstance(aids, list):
+            out.extend(str(x) for x in aids if x is not None)
+        return list(dict.fromkeys(out))
+
+    def _upsert_book(
+        self,
+        token_id: str,
+        best_bid: Any,
+        best_ask: Any,
+        tick_size: Any,
+        event_type: str,
+        event_ts: Any = None,
+        best_bid_size: Optional[float] = None,
+        best_ask_size: Optional[float] = None,
+    ) -> None:
+        tid = str(token_id)
+        snap: Optional[LiveBook] = None
+        with self.ws_lock:
+            book = self.books.get(tid)
+            if book is None:
+                book = LiveBook(token_id=tid)
+                self.books[tid] = book
+
+            new_bid = sf(best_bid, book.best_bid)
+            new_ask = sf(best_ask, book.best_ask)
+            new_bid_sz = best_bid_size if best_bid_size is not None else book.best_bid_size
+            new_ask_sz = best_ask_size if best_ask_size is not None else book.best_ask_size
+
+            # Cont, Stoikov & Talreja Level-1 Order Flow Imbalance (OFI) step with decay
+            ofi_delta = 0.0
+            if book.prev_bid is not None and new_bid is not None and new_bid_sz is not None and book.prev_bid_size is not None:
+                if new_bid > book.prev_bid:
+                    ofi_delta += new_bid_sz
+                elif new_bid == book.prev_bid:
+                    ofi_delta += new_bid_sz - book.prev_bid_size
+                else:
+                    ofi_delta -= book.prev_bid_size
+            if book.prev_ask is not None and new_ask is not None and new_ask_sz is not None and book.prev_ask_size is not None:
+                if new_ask < book.prev_ask:
+                    ofi_delta -= new_ask_sz
+                elif new_ask == book.prev_ask:
+                    ofi_delta -= (new_ask_sz - book.prev_ask_size)
+                else:
+                    ofi_delta += book.prev_ask_size
+
+            book.ofi_accum = 0.90 * book.ofi_accum + ofi_delta
+            book.prev_bid = new_bid
+            book.prev_ask = new_ask
+            book.prev_bid_size = new_bid_sz
+            book.prev_ask_size = new_ask_sz
+
+            book.best_bid = new_bid
+            book.best_ask = new_ask
+            book.best_bid_size = new_bid_sz
+            book.best_ask_size = new_ask_sz
+            book.tick_size = sf(tick_size, book.tick_size) or 0.01
+            ts_val = normalize_epoch_sec(event_ts)
+            book.last_update_ts = ts_val if ts_val > 0 else time.time()
+            book.source_event = event_type
+            self.last_book_ts = time.time()
+            self.stale_resubscribe_count = 0
+
+            if self.on_book_callback is not None:
+                snap = LiveBook(
+                    token_id=book.token_id,
+                    best_bid=book.best_bid,
+                    best_ask=book.best_ask,
+                    best_bid_size=book.best_bid_size,
+                    best_ask_size=book.best_ask_size,
+                    tick_size=book.tick_size,
+                    last_update_ts=book.last_update_ts,
+                    source_event=book.source_event,
+                    ofi_accum=book.ofi_accum,
+                )
+
+        if snap is not None and self.on_book_callback is not None:
+            try:
+                self.on_book_callback(snap)
+            except Exception:
+                pass
+
+    def _handle_msg(self, msg: Any) -> None:
+        events = msg if isinstance(msg, list) else (msg.get("data") if isinstance(msg, dict) and isinstance(msg.get("data"), list) else [msg])
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            ev_type = str(ev.get("event_type") or ev.get("type") or "").lower()
+            if ev_type == "book":
+                targets = self._extract_targets(ev)
+                bb, bsz = best_bid_and_size(ev.get("bids") or [])
+                ba, asz = best_ask_and_size(ev.get("asks") or [])
+                for tid in targets:
+                    self._upsert_book(
+                        tid, bb, ba, ev.get("tick_size"), "book",
+                        ev.get("timestamp") or ev.get("ts"), bsz, asz
+                    )
+            elif ev_type in {"best_bid_ask", "tick_size_change"} or ("best_bid" in ev or "best_ask" in ev):
+                targets = self._extract_targets(ev)
+                for tid in targets:
+                    self._upsert_book(
+                        tid,
+                        ev.get("best_bid"),
+                        ev.get("best_ask"),
+                        ev.get("tick_size") or ev.get("new_tick_size"),
+                        ev_type or "best_bid_ask",
+                        ev.get("timestamp") or ev.get("ts"),
+                    )
+
+
+class UserChannelReconciler:
+    """
+    Polymarket CLOB User WebSocket (`wss://ws-subscriptions-clob.polymarket.com/ws/user`).
+    Tracks exact live order fills & cancellations in real time. No-op when `DRY_RUN=True` or unauthenticated.
+    """
+
+    def __init__(
+        self,
+        creds: Optional[dict[str, Any]],
+        get_pending_fn: Callable[[], Optional[PendingOrder]],
+        set_pending_fn: Callable[[Optional[PendingOrder]], None],
+        get_active_condition_fn: Callable[[], Optional[str]],
+    ) -> None:
+        self.creds = creds or {}
+        self.get_pending = get_pending_fn
+        self.set_pending = set_pending_fn
+        self.get_active_condition = get_active_condition_fn
+
+        self.ws: Any = None
+        self.ws_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.subscribed_markets: set[str] = set()
+        self.ws_thread: Optional[threading.Thread] = None
+        self.heartbeat_thread: Optional[threading.Thread] = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(not Config.DRY_RUN and (self.creds.get("api_key") or self.creds.get("apiKey")))
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        self.ws_thread = threading.Thread(target=self._run_ws, daemon=True)
+        self.ws_thread.start()
+        self.heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self.heartbeat_thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        try:
+            if self.ws:
+                self.ws.close()
+        except Exception:
+            pass
+
+    def ensure_market_subscription(self, condition_id: str) -> None:
+        if not self.enabled or not condition_id:
+            return
+        with self.ws_lock:
+            if not self.ws or condition_id in self.subscribed_markets:
+                return
+            try:
+                self.ws.send(json.dumps({"markets": [condition_id], "operation": "subscribe"}))
+                self.subscribed_markets.add(condition_id)
+            except Exception as e:
+                audit("user_ws_subscribe_error", error=str(e))
+
+    def _run_ws(self) -> None:
+        attempt = 0
+        while not self.stop_event.is_set():
+            try:
+                markets = set()
+                po = self.get_pending()
+                if po and po.condition_id:
+                    markets.add(po.condition_id)
+                ac = self.get_active_condition()
+                if ac:
+                    markets.add(ac)
+                if not markets:
+                    time.sleep(0.5)
+                    continue
+
+                sub = {
+                    "auth": {
+                        "apiKey": self.creds.get("api_key") or self.creds.get("apiKey"),
+                        "secret": self.creds.get("secret"),
+                        "passphrase": self.creds.get("passphrase"),
+                    },
+                    "markets": sorted(markets),
+                    "type": "user",
+                }
+                with self.ws_lock:
+                    self.ws = websocket.create_connection(Config.WS_URL_USER, timeout=Config.WS_RECV_TIMEOUT_SEC)
+                    self.ws.settimeout(Config.WS_RECV_TIMEOUT_SEC)
+                    self.ws.send(json.dumps(sub))
+                    self.subscribed_markets = set(markets)
+                attempt = 0
+
+                while not self.stop_event.is_set():
+                    try:
+                        raw = self.ws.recv()
+                    except WebSocketTimeoutException:
+                        continue
+                    if raw == "PONG":
+                        continue
+                    if raw == "PING":
+                        with self.ws_lock:
+                            if self.ws:
+                                self.ws.send("PONG")
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        continue
+                    self._handle_msg(msg)
+            except Exception as e:
+                with self.ws_lock:
+                    try:
+                        if self.ws:
+                            self.ws.close()
+                    except Exception:
+                        pass
+                    self.ws = None
+                attempt += 1
+                time.sleep(min(Config.WS_RECONNECT_INITIAL_SEC * (2 ** min(attempt - 1, 5)), Config.WS_RECONNECT_MAX_SEC))
+                audit("user_ws_error", error=str(e))
+
+    def _heartbeat_loop(self) -> None:
+        while not self.stop_event.is_set():
+            time.sleep(Config.WS_PING_INTERVAL_SEC)
+            with self.ws_lock:
+                if self.ws:
+                    try:
+                        self.ws.send("PING")
+                    except Exception:
+                        pass
+
+    def _handle_msg(self, msg: Any) -> None:
+        events = msg if isinstance(msg, list) else (msg.get("data") if isinstance(msg, dict) and isinstance(msg.get("data"), list) else [msg])
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            po = self.get_pending()
+            if not po:
+                continue
+            oid = ev.get("order_id") or ev.get("orderID") or ev.get("id") or ev.get("orderId")
+            if oid and po.order_id and str(oid) != str(po.order_id):
+                continue
+
+            ev_type = str(ev.get("type") or ev.get("event_type") or "").lower()
+            ev_name = str(ev.get("event") or ev.get("status") or ev.get("state") or "").lower()
+            price = sf(ev.get("price") or ev.get("match_price") or ev.get("avgPrice"))
+            size = sf(ev.get("size") or ev.get("matched_size") or ev.get("size_matched") or ev.get("shares"), 0.0) or 0.0
+            usdc_raw = sf(ev.get("usdc") or ev.get("notional") or ev.get("quote_amount") or ev.get("cost"))
+            usdc = (usdc_raw / 1_000_000.0 if (usdc_raw and usdc_raw > 10_000) else usdc_raw) if usdc_raw is not None else None
+
+            if ev_type in {"order", "cancellation"} or ev_name in {"canceled", "cancelled", "failed", "rejected", "confirmed", "filled", "completed"}:
+                po.status = ev_name or ev_type or po.status
+                if ev_name in {"canceled", "cancelled", "failed", "rejected"} or ev_type == "cancellation":
+                    po.final = True
+                    po.success = False
+                    self.set_pending(po)
+                elif ev_name in {"confirmed", "filled", "complete", "completed"}:
+                    po.final = True
+                    po.success = True
+                    if price is not None:
+                        po.avg_price = price
+                    if size > 0:
+                        po.matched_shares = size
+                    if usdc is not None:
+                        po.matched_usdc = usdc
+                    self.set_pending(po)
+
+            if ev_type == "trade" or ev_name in {"matched", "mined", "confirmed"}:
+                if size > 0:
+                    prior_sh = max(po.matched_shares, 0.0)
+                    po.matched_shares += size
+                    if price is not None:
+                        prior_avg = po.avg_price if po.avg_price is not None else price
+                        po.avg_price = (prior_avg * prior_sh + price * size) / po.matched_shares
+                if usdc is not None:
+                    po.matched_usdc += usdc
+                if ev_name == "confirmed":
+                    po.final = True
+                    po.success = True
+                self.set_pending(po)

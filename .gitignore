@@ -1,0 +1,48 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets & environment variables (NEVER commit private keys)
+.env
+.env.*
+!.env.example
+
+# Runtime state, logs & generated CSV/HTML/SQLite datasets
+Polymarket_BTC_Bot/data/*.csv
+Polymarket_BTC_Bot/data/*.jsonl
+Polymarket_BTC_Bot/data/*.json
+Polymarket_BTC_Bot/data/*.log
+Polymarket_BTC_Bot/data/*.html
+Polymarket_BTC_Bot/data/*.zip
+!Polymarket_BTC_Bot/data/.gitkeep
+pm_live_state*.json
+pm_live_log*.csv
+pm_audit*.jsonl
+pm_console*.log
+*.err.log
+*.out.log
+
+# Test & linter caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage/
+
+# IDE local state
+.idea/workspace.xml
+.idea/tasks.xml
+.idea/usage.statistics.xml
+.idea/dictionaries/
+.idea/shelf/
+.DS_Store

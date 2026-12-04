@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""
+Executable #1 — Polymarket BTC 5-Min Live & Dry-Run Trading Bot.
+
+Kept strictly separate from historical downloading and offline math scripts.
+Defaults safely to DRY_RUN unless `--live` (or `DRY_RUN=false` in `.env`) is passed.
+Saves full trade + order-book + BTC/TWAP/volatility telemetry to `data/live_trades.csv`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import signal
+import sys
+
+# Ensure package imports work regardless of PyCharm Working Directory
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from pm_bot.clients.btc_price_client import BtcPriceClient
+from pm_bot.clients.gamma_client import GammaClient
+from pm_bot.config import Config
+from pm_bot.execution.live_engine import LiveBotEngine
+from pm_bot.strategies.base import create_strategy
+from pm_bot.utils import log, parse_gamma_btc_market
+
+
+def run_diagnostics() -> int:
+    log("=== Polymarket BTC 5-Min Live Bot Diagnostics ===")
+    gamma = GammaClient()
+    raw = gamma.get_active_btc_5m_markets()
+    parsed = [m for m in (parse_gamma_btc_market(r) for r in raw) if m]
+    log(f"[1/2] Gamma active BTC 5m markets found: {len(parsed)}")
+    for m in parsed[:3]:
+        log(f"      slug={m['slug']} | end={m['end_time'].isoformat()} | target={m['target_price']}")
+
+    btc = BtcPriceClient()
+    spot, src = btc.get_live_spot()
+    log(f"[2/2] Live BTC spot: {spot} ({src})")
+    return 0 if (parsed and spot) else 1
+
+
+def show_status() -> int:
+    p = Path(Config.STATE_FILE)
+    if not p.exists():
+        print(f"No state file yet at {p} (bot has not run yet).")
+        return 0
+    print(json.dumps(json.loads(p.read_text(encoding="utf-8")), indent=2))
+    return 0
+
+
+def reset_halt() -> int:
+    p = Path(Config.STATE_FILE)
+    if p.exists():
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["halted"] = False
+        data["halt_reason"] = ""
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        log(f"Cleared halt flag in {p}")
+    else:
+        log(f"No state file at {p}; nothing to reset.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Polymarket BTC 5-Min Live & Dry-Run Trading Bot")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Force safe simulated paper fills (no real orders)")
+    mode.add_argument("--live", action="store_true", help="Enable REAL USDC order execution (requires .env keys)")
+
+    p.add_argument(
+        "--strategy",
+        choices=["classic", "quant"],
+        default=None,
+        help="Active strategy: 'classic' (end-of-market leading side) or 'quant' (PDF Logit/Vol/OFI/Meta)",
+    )
+    p.add_argument("--stake", type=float, default=None, help="Override STAKE_USDC per trade")
+    p.add_argument("--entry-min-sec", type=float, default=None, help="Min seconds before close to enter (e.g. 25)")
+    p.add_argument("--entry-max-sec", type=float, default=None, help="Max seconds before close to enter (e.g. 65)")
+    p.add_argument("--min-price", type=float, default=None, help="Minimum share price gate (e.g. 0.52)")
+    p.add_argument("--max-price", type=float, default=None, help="Maximum share price gate (e.g. 0.88)")
+    p.add_argument("--min-btc-diff", type=float, default=None, help="Min |BTC_spot - BTC_target| in USD")
+    p.add_argument("--stop-loss-pct", type=float, default=None, help="Stop-loss %% from entry (0 disables)")
+    p.add_argument("--take-profit-pct", type=float, default=None, help="Take-profit %% from entry (0 disables)")
+    p.add_argument("--duration-min", type=float, default=None, help="Optional max runtime in minutes")
+    p.add_argument("--csv-out", type=str, default=None, help="Custom path for analytical live_trades.csv")
+    p.add_argument("--quiet", action="store_true", help="Reduce routine scan log output")
+    p.add_argument("--diagnose", action="store_true", help="Check Gamma + CLOB + BTC connectivity and exit")
+    p.add_argument("--status", action="store_true", help="Print current runtime state JSON and exit")
+    p.add_argument("--reset-halt", action="store_true", help="Clear halted state in live_state.json and exit")
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+
+    if args.status:
+        return show_status()
+    if args.reset_halt:
+        return reset_halt()
+    if args.diagnose:
+        return run_diagnostics()
+
+    if args.dry_run:
+        Config.DRY_RUN = True
+    elif args.live:
+        Config.DRY_RUN = False
+
+    if args.strategy is not None:
+        Config.ACTIVE_STRATEGY = args.strategy
+    if args.stake is not None:
+        Config.STAKE_USDC = args.stake
+    if args.entry_min_sec is not None:
+        Config.ENTRY_WINDOW_MIN_SEC = args.entry_min_sec
+    if args.entry_max_sec is not None:
+        Config.ENTRY_WINDOW_MAX_SEC = args.entry_max_sec
+    if args.min_price is not None:
+        Config.MIN_SHARE_PRICE = args.min_price
+    if args.max_price is not None:
+        Config.MAX_SHARE_PRICE = args.max_price
+    if args.min_btc_diff is not None:
+        Config.MIN_BTC_PRICE_DIFF = args.min_btc_diff
+    if args.stop_loss_pct is not None:
+        Config.STOP_LOSS_PCT_ENABLED = args.stop_loss_pct > 0
+        Config.STOP_LOSS_PCT = max(0.0, args.stop_loss_pct)
+    if args.take_profit_pct is not None:
+        Config.TAKE_PROFIT_PCT_ENABLED = args.take_profit_pct > 0
+        Config.TAKE_PROFIT_PCT = max(0.0, args.take_profit_pct)
+    if args.csv_out:
+        Config.LIVE_TRADES_CSV = args.csv_out
+    if args.quiet:
+        Config.VERBOSE = False
+
+    strategy = create_strategy(Config.ACTIVE_STRATEGY)
+    engine = LiveBotEngine(strategy=strategy)
+
+    def _sig_handler(signum, frame):
+        engine.shutdown_requested = True
+
+    signal.signal(signal.SIGINT, _sig_handler)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _sig_handler)
+
+    engine.run(duration_minutes=args.duration_min)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
