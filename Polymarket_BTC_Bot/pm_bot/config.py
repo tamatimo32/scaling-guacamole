@@ -176,6 +176,13 @@ class Config:
     ENV_BUILDER_PASSPHRASE: str = "BUILDER_PASSPHRASE"
     POLY_WEB3_RPC_URL: str | None = os.getenv("POLY_WEB3_RPC_URL", "").strip() or None
 
+    # Telegram notifications (auto-activates when TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID are set)
+    ENV_TELEGRAM_BOT_TOKEN: str = "TELEGRAM_BOT_TOKEN"
+    ENV_TELEGRAM_CHAT_ID: str = "TELEGRAM_CHAT_ID"
+    ENV_TELEGRAM_THREAD_ID: str = "TELEGRAM_THREAD_ID"
+    TELEGRAM_ENABLED: bool = _env_bool("TELEGRAM_ENABLED", True)
+    TELEGRAM_NOTIFY_DRY_RUN: bool = _env_bool("TELEGRAM_NOTIFY_DRY_RUN", True)
+
     # Auto-redeem
     REDEEM_ENABLED: bool = _env_bool("REDEEM_ENABLED", True)
     REDEEM_SWEEP_ENABLED: bool = _env_bool("REDEEM_SWEEP_ENABLED", True)

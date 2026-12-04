@@ -16,6 +16,7 @@ from pm_bot.clients.btc_price_client import BtcPriceClient
 from pm_bot.clients.clob_ws import MarketWsClient, UserChannelReconciler
 from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
 from pm_bot.clients.gamma_client import GammaClient
+from pm_bot.clients.telegram_notifier import TelegramNotifier
 from pm_bot.clients.trader import RedeemManager, Trader
 from pm_bot.config import Config
 from pm_bot.models import LiveBook, LivePosition, PendingOrder, RuntimeState, TradeDecision
@@ -53,6 +54,7 @@ class LiveBotEngine:
         self.gamma = GammaClient()
         self.data_api = PolymarketDataApiV2Client()
         self.redeem_mgr = RedeemManager(self.trader, self.data_api)
+        self.telegram = TelegramNotifier()
         self.market_ws = MarketWsClient()
         self.btc_client = BtcPriceClient(
             polybolt_creds=self.trader.creds if self.trader.authenticated else None
@@ -161,6 +163,7 @@ class LiveBotEngine:
             self._save_state_unlocked(self.state)
         log(f"HALTED: {reason}")
         audit("bot_halted", reason=reason)
+        self.telegram.notify_alert(mode=self._mode_label(), title="BOT HALTED", detail=reason)
 
     # ------------------------------------------------------------------
     # Portfolio & Risk Checks
@@ -293,6 +296,20 @@ class LiveBotEngine:
                 status="dry_run_filled", note="simulated_fill"
             )
             log(f"[DRY_RUN] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} @ {d.ask:.3f} shares={filled_sh:.2f}")
+            self.telegram.notify_entry(
+                mode="DRY_RUN",
+                slug=slug,
+                strategy=d.strategy_name,
+                side=d.side,
+                price=d.ask,
+                shares=filled_sh,
+                usdc_spent=filled_usdc,
+                secs_left=d.secs_to_close,
+                btc_spot=d.btc_live,
+                btc_target=d.btc_ref,
+                model_prob=d.model_prob,
+                net_edge=d.net_edge,
+            )
             return True
 
         # LIVE execution with transient retry + optional FOK -> FAK
@@ -388,6 +405,20 @@ class LiveBotEngine:
             status=cur_po.status, note="live_fill"
         )
         log(f"[LIVE] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} @ {avg_px:.3f} shares={sh:.4f}")
+        self.telegram.notify_entry(
+            mode="LIVE",
+            slug=slug,
+            strategy=d.strategy_name,
+            side=d.side,
+            price=avg_px,
+            shares=sh,
+            usdc_spent=usdc_spent,
+            secs_left=d.secs_to_close,
+            btc_spot=d.btc_live,
+            btc_target=d.btc_ref,
+            model_prob=d.model_prob,
+            net_edge=d.net_edge,
+        )
         return True
 
     @staticmethod
@@ -466,6 +497,15 @@ class LiveBotEngine:
             self.set_position(None)
             self.set_cooldown(Config.COOLDOWN_AFTER_EXIT_SEC)
             log(f"[DRY_RUN] EXITED {pos.market_slug} | reason={reason} @ {exit_bid:.3f} net_pnl={net_pnl:+.2f} USDC")
+            self.telegram.notify_exit(
+                mode="DRY_RUN",
+                slug=pos.market_slug,
+                side=pos.side,
+                exit_px=exit_bid,
+                reason=reason,
+                net_pnl=net_pnl,
+                cum_today=cum_today,
+            )
             return True
 
         # Live sell with stop-loss FOK->FAK ladder + balance/allowance retry
@@ -502,6 +542,11 @@ class LiveBotEngine:
                     "reason_or_note": reason,
                 }
             )
+            self.telegram.notify_alert(
+                mode=self._mode_label(),
+                title=f"EXIT FAILED ({pos.market_slug})",
+                detail=f"Side: {pos.side.upper()} | Reason: {reason} | Target Bid: {exit_bid:.3f}",
+            )
             return False
 
         oid = str(resp.get("orderID", ""))
@@ -516,6 +561,15 @@ class LiveBotEngine:
         self.set_position(None)
         self.set_cooldown(Config.COOLDOWN_AFTER_EXIT_SEC)
         log(f"[LIVE] EXITED {pos.market_slug} | reason={reason} @ {exit_bid:.3f} pnl={net_pnl:+.2f} USDC")
+        self.telegram.notify_exit(
+            mode="LIVE",
+            slug=pos.market_slug,
+            side=pos.side,
+            exit_px=exit_bid,
+            reason=reason,
+            net_pnl=net_pnl,
+            cum_today=cum_today,
+        )
         return True
 
     def _sell_with_allowance_retries(self, token_id: str, shares: float, worst_px: float, ot: OrderType) -> dict[str, Any]:
@@ -595,6 +649,18 @@ class LiveBotEngine:
         self.add_traded_slug(pos.market_slug)
         self.set_position(None)
         log(f"[{self._mode_label()}] RESOLVED {pos.market_slug} | side={pos.side.upper()} won={won} pnl={net_pnl:+.2f} USDC ({pnl_src})")
+        with self._state_lock:
+            cum_total = self.state.realized_pnl_total
+        self.telegram.notify_resolved(
+            mode=self._mode_label(),
+            slug=pos.market_slug,
+            side=pos.side,
+            won=won,
+            net_pnl=net_pnl,
+            cum_today=cum_today,
+            cum_total=cum_total,
+            redeemed=redeem_ok,
+        )
 
     def _write_decision_csv(
         self,
@@ -610,6 +676,7 @@ class LiveBotEngine:
     ) -> None:
         with self._state_lock:
             cum_today = self.state.realized_pnl_today
+        note_full = f"{note}|{json.dumps(d.extra, separators=(',', ':'))}" if d.extra else note
         append_live_csv(
             {
                 "mode": self._mode_label(),
@@ -644,7 +711,7 @@ class LiveBotEngine:
                 "cum_pnl_today_usdc": round(cum_today, 4),
                 "order_id": order_id,
                 "status": status,
-                "reason_or_note": note,
+                "reason_or_note": note_full,
             }
         )
 
@@ -719,7 +786,8 @@ class LiveBotEngine:
 
     def run(self, *, duration_minutes: Optional[float] = None, max_cycles: Optional[int] = None) -> None:
         self.startup_checks()
-        self.btc_client.start(seed_history_sec=360)
+        self.telegram.start()
+        self.btc_client.start(seed_history_sec=900)
         self.market_ws.start()
         self.reconciler.start()
 
@@ -729,9 +797,20 @@ class LiveBotEngine:
         conn_errors = 0
         loop_errors = 0
 
+        stake_desc = (
+            f"Quarter-Kelly (cap ${Config.QUANT_MAX_STAKE_USDC:.2f})"
+            if (self.strategy.name in {"quant", "bb_adx"} and Config.QUANT_USE_KELLY_SIZING)
+            else f"${Config.STAKE_USDC:.2f} fixed"
+        )
         log(
             f"Bot started | mode={self._mode_label()} | strategy={self.strategy.name} | "
-            f"csv={Config.LIVE_TRADES_CSV}"
+            f"stake={stake_desc} | telegram={'on' if self.telegram.enabled else 'off'} | csv={Config.LIVE_TRADES_CSV}"
+        )
+        self.telegram.notify_startup(
+            mode=self._mode_label(),
+            strategy=self.strategy.name,
+            stake_desc=stake_desc,
+            csv_path=Config.LIVE_TRADES_CSV,
         )
         try:
             while not self.shutdown_requested:
@@ -876,7 +955,15 @@ class LiveBotEngine:
             self.market_ws.stop()
             self.btc_client.stop()
             with self._state_lock:
-                log(
-                    f"Shutdown summary | PnL today: {self.state.realized_pnl_today:+.2f} USDC | "
-                    f"PnL total: {self.state.realized_pnl_total:+.2f} USDC | CSV: {Config.LIVE_TRADES_CSV}"
-                )
+                pnl_today = self.state.realized_pnl_today
+                pnl_total = self.state.realized_pnl_total
+            log(
+                f"Shutdown summary | PnL today: {pnl_today:+.2f} USDC | "
+                f"PnL total: {pnl_total:+.2f} USDC | CSV: {Config.LIVE_TRADES_CSV}"
+            )
+            self.telegram.notify_shutdown(
+                mode=self._mode_label(),
+                pnl_today=pnl_today,
+                pnl_total=pnl_total,
+            )
+            self.telegram.stop()

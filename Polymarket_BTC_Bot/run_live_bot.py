@@ -21,6 +21,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from pm_bot.clients.btc_price_client import BtcPriceClient
 from pm_bot.clients.gamma_client import GammaClient
+from pm_bot.clients.telegram_notifier import TelegramNotifier
 from pm_bot.config import Config
 from pm_bot.execution.live_engine import LiveBotEngine
 from pm_bot.strategies.base import create_strategy
@@ -90,6 +91,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--csv-out", type=str, default=None, help="Custom path for analytical live_trades.csv")
     p.add_argument("--quiet", action="store_true", help="Reduce routine scan log output")
     p.add_argument("--diagnose", action="store_true", help="Check Gamma + CLOB + BTC connectivity and exit")
+    p.add_argument("--test-telegram", action="store_true", help="Send a test Telegram message using .env credentials and exit")
+    p.add_argument("--no-telegram", action="store_true", help="Disable Telegram notifications for this run")
     p.add_argument("--status", action="store_true", help="Print current runtime state JSON and exit")
     p.add_argument("--reset-halt", action="store_true", help="Clear halted state in live_state.json and exit")
     return p
@@ -104,6 +107,14 @@ def main() -> int:
         return reset_halt()
     if args.diagnose:
         return run_diagnostics()
+    if args.test_telegram:
+        tg = TelegramNotifier(enabled=True)
+        ok, detail = tg.send_sync("✅ Polymarket BTC Bot: Telegram notification test succeeded!")
+        log(f"Telegram test: {'SUCCESS' if ok else 'FAILED'} ({detail})")
+        return 0 if ok else 1
+
+    if args.no_telegram:
+        Config.TELEGRAM_ENABLED = False
 
     if args.dry_run:
         Config.DRY_RUN = True
