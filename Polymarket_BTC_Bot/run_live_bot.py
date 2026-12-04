@@ -72,9 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument(
         "--strategy",
-        choices=["classic", "quant"],
+        choices=["classic", "quant", "bb_adx"],
         default=None,
-        help="Active strategy: 'classic' (end-of-market leading side) or 'quant' (PDF Logit/Vol/OFI/Meta)",
+        help="Active strategy: 'classic', 'quant' (Pure Math TWAP+OFI), or 'bb_adx' (Multi-TF BB+Wilder ADX/DI)",
     )
     p.add_argument("--stake", type=float, default=None, help="Override STAKE_USDC per trade")
     p.add_argument("--entry-min-sec", type=float, default=None, help="Min seconds before close to enter (e.g. 25)")
