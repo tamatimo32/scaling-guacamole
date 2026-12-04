@@ -1,0 +1,870 @@
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import timedelta
+import json
+from pathlib import Path
+import random
+import threading
+import time
+from typing import Any, Optional
+import requests
+
+from py_clob_client.clob_types import OrderType
+
+from pm_bot.clients.btc_price_client import BtcPriceClient
+from pm_bot.clients.clob_ws import MarketWsClient, UserChannelReconciler
+from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
+from pm_bot.clients.gamma_client import GammaClient
+from pm_bot.clients.trader import RedeemManager, Trader
+from pm_bot.config import Config
+from pm_bot.models import LiveBook, LivePosition, PendingOrder, RuntimeState, TradeDecision
+from pm_bot.strategies.base import BaseStrategy, create_strategy
+from pm_bot.strategies.quant_math import polymarket_taker_fee_usdc
+from pm_bot.utils import (
+    append_live_csv,
+    audit,
+    dt_to_iso,
+    ensure_live_csv,
+    floor_to_tick,
+    log,
+    parse_gamma_btc_market,
+    parse_iso,
+    round_tick,
+    sf,
+    today_utc_str,
+    utc_now,
+)
+
+
+class LiveBotEngine:
+    """
+    Production single-process Polymarket BTC 5-minute bot engine.
+    Keeps live/dry-run trading cleanly isolated from strategy math & historical CSV scripts.
+    """
+
+    def __init__(self, strategy: Optional[BaseStrategy] = None) -> None:
+        self.strategy: BaseStrategy = strategy or create_strategy(Config.ACTIVE_STRATEGY)
+        self._state_lock = threading.Lock()
+        self.state: RuntimeState = self._load_state()
+        self.shutdown_requested: bool = False
+
+        self.trader = Trader(require_auth=not Config.DRY_RUN)
+        self.gamma = GammaClient()
+        self.data_api = PolymarketDataApiV2Client()
+        self.redeem_mgr = RedeemManager(self.trader, self.data_api)
+        self.market_ws = MarketWsClient()
+        self.btc_client = BtcPriceClient(
+            polybolt_creds=self.trader.creds if self.trader.authenticated else None
+        )
+        self.reconciler = UserChannelReconciler(
+            creds=self.trader.creds,
+            get_pending_fn=self.get_pending_order,
+            set_pending_fn=self.set_pending_order,
+            get_active_condition_fn=lambda: (p.condition_id if (p := self.get_position()) else None),
+        )
+
+        self._portfolio_ref_usdc: Optional[float] = None
+        self._last_portfolio_check_ts: float = 0.0
+        self._rest_fallback_streak: dict[str, int] = {}
+
+    # ------------------------------------------------------------------
+    # State Persistence
+    # ------------------------------------------------------------------
+
+    def _load_state(self) -> RuntimeState:
+        p = Path(Config.STATE_FILE)
+        if not p.exists():
+            st = RuntimeState(day_utc=today_utc_str())
+            self._save_state_unlocked(st)
+            return st
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            st = RuntimeState(
+                day_utc=raw.get("day_utc", today_utc_str()),
+                realized_pnl_today=float(raw.get("realized_pnl_today", 0.0)),
+                realized_pnl_total=float(raw.get("realized_pnl_total", 0.0)),
+                consecutive_losses=int(raw.get("consecutive_losses", 0)),
+                cooldown_until_ts=float(raw.get("cooldown_until_ts", 0.0)),
+                halted=bool(raw.get("halted", False)),
+                halt_reason=str(raw.get("halt_reason", "")),
+                traded_slugs=list(raw.get("traded_slugs", [])),
+                position=raw.get("position"),
+                pending_order=raw.get("pending_order"),
+            )
+            if Config.RESET_DAILY_RISK_ON_START:
+                st.day_utc = today_utc_str()
+                st.realized_pnl_today = 0.0
+                st.consecutive_losses = 0
+                st.cooldown_until_ts = 0.0
+            if Config.RESET_TOTAL_PNL_ON_START:
+                st.realized_pnl_total = 0.0
+            self._save_state_unlocked(st)
+            return st
+        except Exception:
+            return RuntimeState(day_utc=today_utc_str())
+
+    def _save_state_unlocked(self, st: RuntimeState) -> None:
+        p = Path(Config.STATE_FILE)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(asdict(st), indent=2), encoding="utf-8")
+        tmp.replace(p)
+
+    def get_position(self) -> Optional[LivePosition]:
+        with self._state_lock:
+            return LivePosition(**self.state.position) if self.state.position else None
+
+    def set_position(self, pos: Optional[LivePosition]) -> None:
+        with self._state_lock:
+            self.state.position = asdict(pos) if pos else None
+            self._save_state_unlocked(self.state)
+
+    def get_pending_order(self) -> Optional[PendingOrder]:
+        with self._state_lock:
+            return PendingOrder(**self.state.pending_order) if self.state.pending_order else None
+
+    def set_pending_order(self, po: Optional[PendingOrder]) -> None:
+        with self._state_lock:
+            self.state.pending_order = asdict(po) if po else None
+            self._save_state_unlocked(self.state)
+
+    def add_traded_slug(self, slug: str) -> None:
+        with self._state_lock:
+            if slug not in self.state.traded_slugs:
+                self.state.traded_slugs.append(slug)
+                self.state.traded_slugs = self.state.traded_slugs[-300:]
+                self._save_state_unlocked(self.state)
+
+    def set_cooldown(self, seconds: float) -> None:
+        with self._state_lock:
+            self.state.cooldown_until_ts = max(self.state.cooldown_until_ts, time.time() + seconds)
+            self._save_state_unlocked(self.state)
+
+    def record_pnl(self, pnl_usdc: float) -> float:
+        with self._state_lock:
+            today = today_utc_str()
+            if self.state.day_utc != today:
+                self.state.day_utc = today
+                self.state.realized_pnl_today = 0.0
+                self.state.consecutive_losses = 0
+            self.state.realized_pnl_today += pnl_usdc
+            self.state.realized_pnl_total += pnl_usdc
+            self.state.consecutive_losses = (self.state.consecutive_losses + 1) if pnl_usdc < 0 else 0
+            self._save_state_unlocked(self.state)
+            return self.state.realized_pnl_today
+
+    def halt(self, reason: str) -> None:
+        with self._state_lock:
+            self.state.halted = True
+            self.state.halt_reason = reason
+            self._save_state_unlocked(self.state)
+        log(f"HALTED: {reason}")
+        audit("bot_halted", reason=reason)
+
+    # ------------------------------------------------------------------
+    # Portfolio & Risk Checks
+    # ------------------------------------------------------------------
+
+    def estimate_portfolio_usdc(self) -> Optional[float]:
+        if Config.DRY_RUN or not self.trader.authenticated:
+            return None
+        cash = self.trader.get_balance_usdc()
+        if cash is None:
+            return None
+        addr = self.trader.data_api_user_address
+        mtm = self.data_api.fetch_portfolio_value_usdc(addr) if addr else 0.0
+        return round(cash + (mtm or 0.0), 2)
+
+    def check_risk_limits(self) -> bool:
+        with self._state_lock:
+            if self.state.halted:
+                return False
+        if (
+            not Config.DRY_RUN
+            and Config.HALT_ON_PORTFOLIO_MIN_FRACTION
+            and self._portfolio_ref_usdc is not None
+            and self._portfolio_ref_usdc > 0
+            and (time.time() - self._last_portfolio_check_ts) >= Config.PORTFOLIO_HALT_CHECK_MIN_INTERVAL_SEC
+        ):
+            self._last_portfolio_check_ts = time.time()
+            cur = self.estimate_portfolio_usdc()
+            floor = self._portfolio_ref_usdc * Config.PORTFOLIO_MIN_FRACTION_OF_REF
+            if cur is not None and cur <= floor:
+                self.halt(f"portfolio {cur:.2f} USDC <= floor {floor:.2f} USDC")
+                return False
+        return True
+
+    # ------------------------------------------------------------------
+    # Startup & Order Book Helpers
+    # ------------------------------------------------------------------
+
+    def startup_checks(self) -> None:
+        ensure_live_csv()
+        r = requests.get(f"{Config.CLOB_HOST}/ok", timeout=10)
+        r.raise_for_status()
+
+        if not Config.DRY_RUN:
+            bal = self.trader.get_balance_usdc()
+            log(f"Wallet collateral balance: {bal if bal is not None else 'unknown'} USDC")
+            if bal is not None and bal < Config.MIN_BALANCE_USDC:
+                raise RuntimeError(f"Balance {bal:.2f} USDC < MIN_BALANCE_USDC ({Config.MIN_BALANCE_USDC:.2f})")
+            if Config.STARTUP_CANCEL_ALL:
+                open_orders = self.trader.get_open_orders()
+                if open_orders:
+                    self.trader.cancel_all()
+                    log(f"Cancelled {len(open_orders)} stale open order(s) on startup.")
+            self._portfolio_ref_usdc = self.estimate_portfolio_usdc()
+            if self._portfolio_ref_usdc is not None:
+                log(f"Session portfolio reference: {self._portfolio_ref_usdc:.2f} USDC")
+
+        # Clear expired stale positions on startup
+        pos = self.get_position()
+        if pos is not None:
+            if utc_now() >= parse_iso(pos.market_end_iso) + timedelta(seconds=60):
+                log(f"Clearing expired startup position: {pos.market_slug}")
+                self.set_position(None)
+
+    def fetch_market_books(self, market: dict[str, Any]) -> tuple[Optional[LiveBook], Optional[LiveBook], bool]:
+        ytid = str(market["tokens"]["yes"]["token_id"])
+        ntid = str(market["tokens"]["no"]["token_id"])
+        self.market_ws.ensure_assets_subscribed([ytid, ntid])
+
+        yb, nb = None, None
+        for _ in range(Config.BOOK_WAIT_RETRIES):
+            yb = self.market_ws.get_live_book(ytid)
+            nb = self.market_ws.get_live_book(ntid)
+            if yb is not None and nb is not None:
+                break
+            time.sleep(Config.BOOK_WAIT_SLEEP_SEC)
+
+        now_ts = time.time()
+        used_rest_fallback = False
+        if yb is None or (now_ts - yb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC:
+            rb = self.trader.get_live_book_rest(ytid)
+            if rb is not None:
+                yb = rb
+                used_rest_fallback = True
+        if nb is None or (now_ts - nb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC:
+            rb = self.trader.get_live_book_rest(ntid)
+            if rb is not None:
+                nb = rb
+                used_rest_fallback = True
+
+        if Config.DRY_RUN and Config.ALLOW_SYNTHETIC_ENTRY_DRY_RUN:
+            if yb is None:
+                yb = self.trader.get_live_book_synthetic(ytid)
+            if nb is None:
+                nb = self.trader.get_live_book_synthetic(ntid)
+
+        return yb, nb, used_rest_fallback
+
+    # ------------------------------------------------------------------
+    # Entry, Exit & Resolution Execution (with Complete Analytical CSV)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _mode_label() -> str:
+        return "DRY_RUN" if Config.DRY_RUN else "LIVE"
+
+    def place_entry(self, market: dict[str, Any], d: TradeDecision) -> bool:
+        slug = market["slug"]
+        cond_id = market["condition_id"]
+        if not Config.DRY_RUN and Config.MIN_BALANCE_USDC > 0:
+            bal = self.trader.get_balance_usdc()
+            if bal is not None and bal < (d.stake_usdc + Config.MIN_BALANCE_USDC):
+                log(f"Skipping entry on {slug}: insufficient USDC ({bal:.2f})")
+                return False
+
+        if Config.DRY_RUN:
+            avail = d.ask_size if (d.ask_size is not None and d.ask_size >= 0) else d.est_shares
+            if avail + 1e-9 < d.est_shares and not Config.ENTRY_FOK_THEN_FAK:
+                self._write_decision_csv("ENTRY_FAIL", market, d, status="dry_run_fok_unfilled", note="insufficient ask size")
+                self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
+                return False
+            filled_sh = min(d.est_shares, avail) if Config.ENTRY_FOK_THEN_FAK else d.est_shares
+            filled_usdc = filled_sh * d.ask
+            oid = f"DRY-{int(time.time() * 1000)}"
+            pos = self._build_position_from_fill(market, d, oid, "dry_run_filled", filled_sh, filled_usdc, d.ask)
+            self.set_position(pos)
+            self.add_traded_slug(slug)
+            self._write_decision_csv(
+                "ENTRY", market, d, order_id=oid, matched_shares=filled_sh, usdc_amount=filled_usdc,
+                status="dry_run_filled", note="simulated_fill"
+            )
+            log(f"[DRY_RUN] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} @ {d.ask:.3f} shares={filled_sh:.2f}")
+            return True
+
+        # LIVE execution with transient retry + optional FOK -> FAK
+        resp: Optional[dict[str, Any]] = None
+        for attempt in range(max(1, Config.ENTRY_API_MAX_RETRIES)):
+            try:
+                resp = self.trader.buy_market(d.token_id, d.stake_usdc, d.worst_buy, OrderType.FOK)
+                break
+            except Exception as e:
+                err_s = str(e).upper()
+                if Config.ENTRY_FOK_THEN_FAK and "FOK" in err_s and "NOT" in err_s:
+                    resp = {"success": False, "errorMsg": str(e)}
+                    break
+                if attempt + 1 < Config.ENTRY_API_MAX_RETRIES:
+                    time.sleep(min(Config.ENTRY_API_RETRY_BASE_SEC * (2 ** attempt), Config.ENTRY_API_RETRY_MAX_SEC))
+                    continue
+                self._write_decision_csv("ENTRY_FAIL", market, d, status="error", note=str(e))
+                self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
+                return False
+
+        if resp and not resp.get("success") and Config.ENTRY_FOK_THEN_FAK:
+            try:
+                resp = self.trader.buy_market(d.token_id, d.stake_usdc, d.worst_buy, OrderType.FAK)
+            except Exception as e:
+                self._write_decision_csv("ENTRY_FAIL", market, d, status="fak_error", note=str(e))
+                self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
+                return False
+
+        if not resp or not resp.get("success") or not resp.get("orderID"):
+            self._write_decision_csv("ENTRY_FAIL", market, d, status="rejected", note=json.dumps(resp or {}))
+            self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
+            return False
+
+        oid = str(resp["orderID"])
+        po = PendingOrder(
+            order_id=oid,
+            market_slug=slug,
+            market_id=market["market_id"],
+            condition_id=cond_id,
+            token_id=d.token_id,
+            side=d.side,
+            action="ENTRY",
+            created_at_iso=dt_to_iso(utc_now()),
+            requested_amount=d.stake_usdc,
+            worst_price=d.worst_buy,
+            market_end_iso=dt_to_iso(market["end_time"]),
+            stop_price=d.stop_price,
+            target_price=d.btc_ref,
+            entry_strategy=d.strategy_name,
+        )
+        self.set_pending_order(po)
+        self.reconciler.ensure_market_subscription(cond_id)
+
+        deadline = time.time() + Config.ORDER_RECONCILE_TIMEOUT_SEC
+        while time.time() < deadline:
+            cur_po = self.get_pending_order()
+            if cur_po and cur_po.final:
+                break
+            time.sleep(0.25)
+
+        cur_po = self.get_pending_order()
+        if cur_po and not cur_po.final:
+            # Poll REST order state before giving up
+            order_info = self.trader.get_order(oid)
+            if isinstance(order_info, dict):
+                matched = sf(order_info.get("size_matched") or order_info.get("matched_size"), 0.0) or 0.0
+                if matched > 0:
+                    cur_po.matched_shares = matched
+                    cur_po.avg_price = sf(order_info.get("avg_price") or order_info.get("price"), d.ask)
+                    cur_po.matched_usdc = matched * (cur_po.avg_price or d.ask)
+                    cur_po.final = True
+                    cur_po.success = True
+            if not cur_po.final:
+                self.trader.cancel_order(oid)
+                self.set_pending_order(None)
+                self._write_decision_csv("ENTRY_FAIL", market, d, order_id=oid, status="reconcile_timeout", note="cancelled")
+                return False
+
+        if not cur_po or not cur_po.success:
+            self.set_pending_order(None)
+            self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
+            return False
+
+        avg_px = cur_po.avg_price or d.ask
+        sh = cur_po.matched_shares if cur_po.matched_shares > 0 else (d.stake_usdc / avg_px)
+        usdc_spent = cur_po.matched_usdc if cur_po.matched_usdc > 0 else (sh * avg_px)
+        pos = self._build_position_from_fill(market, d, oid, cur_po.status, sh, usdc_spent, avg_px)
+        self.set_position(pos)
+        self.set_pending_order(None)
+        self.add_traded_slug(slug)
+        self._write_decision_csv(
+            "ENTRY", market, d, order_id=oid, matched_shares=sh, usdc_amount=usdc_spent,
+            status=cur_po.status, note="live_fill"
+        )
+        log(f"[LIVE] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} @ {avg_px:.3f} shares={sh:.4f}")
+        return True
+
+    @staticmethod
+    def _build_position_from_fill(
+        market: dict[str, Any],
+        d: TradeDecision,
+        order_id: str,
+        status: str,
+        shares: float,
+        usdc_spent: float,
+        avg_px: float,
+    ) -> LivePosition:
+        fee_est = polymarket_taker_fee_usdc(shares, avg_px, Config.TAKER_FEE_COEFF_BTC_SHORT)
+        return LivePosition(
+            market_slug=market["slug"],
+            market_id=market["market_id"],
+            condition_id=market["condition_id"],
+            token_id=d.token_id,
+            side=d.side,
+            entry_time_iso=dt_to_iso(utc_now()),
+            market_end_iso=dt_to_iso(market["end_time"]),
+            entry_price_est=d.ask,
+            shares_requested_est=d.est_shares,
+            spent_usdc_requested=d.stake_usdc,
+            stop_price=d.stop_price,
+            target_price=d.btc_ref,
+            entry_strategy=d.strategy_name,
+            entry_order_id=order_id,
+            entry_status=status,
+            filled_shares=shares,
+            filled_usdc=usdc_spent,
+            avg_fill_price=avg_px,
+            fill_confirmed=True,
+            entry_secs_to_close=round(d.secs_to_close, 2),
+            entry_btc_spot=d.btc_live,
+            entry_btc_twap_60s=d.btc_twap_60s,
+            entry_rv_per_sqrt_sec=d.rv_per_sqrt_sec,
+            entry_spread=d.yes_spread if d.side == "yes" else d.no_spread,
+            entry_micro_price=d.micro_price,
+            entry_ofi=d.ofi,
+            entry_model_prob=d.model_prob,
+            entry_meta_prob=d.meta_prob,
+            entry_fee_est_usdc=fee_est,
+        )
+
+    def place_exit(self, pos: LivePosition, exit_bid: float, tick: float, reason: str, book: Optional[LiveBook] = None) -> bool:
+        shares = pos.filled_shares
+        if shares < Config.MIN_EXIT_SHARES:
+            self.set_position(None)
+            return False
+
+        if not Config.DRY_RUN:
+            bal_sh, _ = self.trader.get_conditional_token_balance_allowance(pos.token_id)
+            if bal_sh is not None:
+                if bal_sh < Config.MIN_EXIT_SHARES:
+                    self.set_position(None)
+                    return False
+                if bal_sh + 1e-6 < shares:
+                    shares = max(Config.MIN_EXIT_SHARES, bal_sh - 1e-6)
+
+        worst_sell = round_tick(floor_to_tick(max(0.01, exit_bid - Config.SELL_WORST_SLIPPAGE), tick), tick)
+        btc_snap = self.btc_client.get_market_btc_snapshot(
+            {"start_time": parse_iso(pos.market_end_iso) - timedelta(seconds=300), "target_price": pos.target_price}
+        )
+        secs_left = (parse_iso(pos.market_end_iso) - utc_now()).total_seconds()
+
+        if Config.DRY_RUN:
+            exit_fee = polymarket_taker_fee_usdc(shares, exit_bid, Config.TAKER_FEE_COEFF_BTC_SHORT)
+            proceeds = shares * exit_bid - exit_fee
+            net_pnl = proceeds - pos.filled_usdc - pos.entry_fee_est_usdc
+            cum_today = self.record_pnl(net_pnl)
+            self._write_position_close_csv(
+                "EXIT", pos, exit_bid, shares, proceeds, exit_fee, net_pnl, cum_today,
+                f"DRY-EXIT-{int(time.time() * 1000)}", "dry_run_exited", reason, secs_left, book, btc_snap
+            )
+            self.set_position(None)
+            self.set_cooldown(Config.COOLDOWN_AFTER_EXIT_SEC)
+            log(f"[DRY_RUN] EXITED {pos.market_slug} | reason={reason} @ {exit_bid:.3f} net_pnl={net_pnl:+.2f} USDC")
+            return True
+
+        # Live sell with stop-loss FOK->FAK ladder + balance/allowance retry
+        resp: Optional[dict[str, Any]] = None
+        wcur = worst_sell
+        deadline = time.time() + max(0.5, Config.EXIT_LADDER_MAX_SEC)
+        while time.time() < deadline:
+            for ot in (OrderType.FOK, OrderType.FAK):
+                try:
+                    resp = self._sell_with_allowance_retries(pos.token_id, shares, wcur, ot)
+                    if resp and resp.get("success") and resp.get("orderID"):
+                        break
+                except Exception:
+                    continue
+            if resp and resp.get("success") and resp.get("orderID"):
+                break
+            wcur = max(0.01, round_tick(wcur - Config.EXIT_LADDER_TICK_STEPS * (tick or 0.01), tick or 0.01))
+            time.sleep(0.1)
+
+        if not resp or not resp.get("success"):
+            append_live_csv(
+                {
+                    "mode": self._mode_label(),
+                    "action": "EXIT_FAIL",
+                    "strategy": pos.entry_strategy,
+                    "market_slug": pos.market_slug,
+                    "condition_id": pos.condition_id,
+                    "side": pos.side,
+                    "token_id": pos.token_id,
+                    "secs_to_close": round(secs_left, 2),
+                    "price": exit_bid,
+                    "shares_requested": shares,
+                    "status": "exit_failed",
+                    "reason_or_note": reason,
+                }
+            )
+            return False
+
+        oid = str(resp.get("orderID", ""))
+        exit_fee = polymarket_taker_fee_usdc(shares, exit_bid, Config.TAKER_FEE_COEFF_BTC_SHORT)
+        proceeds = shares * exit_bid
+        net_pnl = proceeds - pos.filled_usdc
+        cum_today = self.record_pnl(net_pnl)
+        self._write_position_close_csv(
+            "EXIT", pos, exit_bid, shares, proceeds, exit_fee, net_pnl, cum_today,
+            oid, "live_exited", reason, secs_left, book, btc_snap
+        )
+        self.set_position(None)
+        self.set_cooldown(Config.COOLDOWN_AFTER_EXIT_SEC)
+        log(f"[LIVE] EXITED {pos.market_slug} | reason={reason} @ {exit_bid:.3f} pnl={net_pnl:+.2f} USDC")
+        return True
+
+    def _sell_with_allowance_retries(self, token_id: str, shares: float, worst_px: float, ot: OrderType) -> dict[str, Any]:
+        last_exc: Optional[Exception] = None
+        for i in range(max(1, Config.EXIT_BALANCE_ALLOWANCE_MAX_RETRIES)):
+            try:
+                return self.trader.sell_market(token_id, shares, worst_px, ot)
+            except Exception as e:
+                last_exc = e
+                txt = str(e).lower()
+                if ("allowance" in txt or "balance" in txt) and i + 1 < Config.EXIT_BALANCE_ALLOWANCE_MAX_RETRIES:
+                    time.sleep(Config.EXIT_BALANCE_ALLOWANCE_RETRY_DELAY_SEC)
+                    continue
+                raise
+        if last_exc:
+            raise last_exc
+        return {}
+
+    def handle_resolved_position(self, pos: LivePosition) -> None:
+        """
+        Resolve settled positions using:
+        1. Polymarket Data API v2 `/v2/positions?status=CLOSED` (`realized_pnl`) when live
+        2. Gamma market `winningOutcome`
+        3. 60-second BTC settlement TWAP (`btc.twap_60s >= pos.target_price`) fallback
+        And ALWAYS write a complete `RESOLVED` row to `live_trades.csv`!
+        """
+        raw_mkt = self.gamma.get_market_by_slug(pos.market_slug)
+        parsed = parse_gamma_btc_market(raw_mkt) if raw_mkt else None
+        winning = parsed["winning"] if (parsed and parsed.get("winning") in {"yes", "no"}) else ""
+
+        btc_snap = self.btc_client.get_market_btc_snapshot(
+            {"start_time": parse_iso(pos.market_end_iso) - timedelta(seconds=300), "target_price": pos.target_price}
+        )
+        settle_btc = btc_snap.twap_60s if btc_snap.twap_60s is not None else btc_snap.spot_price
+        pnl_src = "gamma_winner"
+
+        if winning not in {"yes", "no"} and settle_btc is not None and pos.target_price is not None:
+            winning = "yes" if settle_btc >= pos.target_price else "no"
+            pnl_src = "twap_60s_inference"
+
+        redeem_ok = False
+        api_pnl: Optional[float] = None
+        if not Config.DRY_RUN:
+            redeem_ok = self.redeem_mgr.try_redeem(pos.condition_id, pos.market_slug)
+            addr = self.trader.data_api_user_address
+            if addr:
+                api_pnl = self.data_api.fetch_closed_realized_pnl(addr, pos.condition_id, pos.token_id)
+
+        won = (pos.side == winning) if winning in {"yes", "no"} else bool(redeem_ok)
+        payout_px = 1.0 if won else 0.0
+        payout_usdc = pos.filled_shares * payout_px
+
+        if api_pnl is not None:
+            net_pnl = api_pnl
+            pnl_src = "data_api_v2_closed_pnl"
+        else:
+            fee_drag = pos.entry_fee_est_usdc if Config.DRY_RUN else 0.0
+            net_pnl = payout_usdc - pos.filled_usdc - fee_drag
+
+        cum_today = self.record_pnl(net_pnl)
+        self._write_position_close_csv(
+            "RESOLVED",
+            pos,
+            payout_px,
+            pos.filled_shares,
+            payout_usdc,
+            0.0,
+            net_pnl,
+            cum_today,
+            pos.entry_order_id or "",
+            "settled_win" if won else "settled_loss",
+            f"{pnl_src}|redeem={redeem_ok}",
+            0.0,
+            None,
+            btc_snap,
+        )
+        self.add_traded_slug(pos.market_slug)
+        self.set_position(None)
+        log(f"[{self._mode_label()}] RESOLVED {pos.market_slug} | side={pos.side.upper()} won={won} pnl={net_pnl:+.2f} USDC ({pnl_src})")
+
+    def _write_decision_csv(
+        self,
+        action: str,
+        market: dict[str, Any],
+        d: TradeDecision,
+        *,
+        order_id: str = "",
+        matched_shares: Optional[float] = None,
+        usdc_amount: Optional[float] = None,
+        status: str = "",
+        note: str = "",
+    ) -> None:
+        with self._state_lock:
+            cum_today = self.state.realized_pnl_today
+        append_live_csv(
+            {
+                "mode": self._mode_label(),
+                "action": action,
+                "strategy": d.strategy_name,
+                "market_slug": market["slug"],
+                "condition_id": market["condition_id"],
+                "side": d.side,
+                "token_id": d.token_id,
+                "secs_to_close": round(d.secs_to_close, 2),
+                "price": round(d.ask, 4),
+                "bid": round(d.bid, 4),
+                "ask": round(d.ask, 4),
+                "spread": round(d.yes_spread if d.side == "yes" else d.no_spread, 4),
+                "bid_size": d.bid_size,
+                "ask_size": d.ask_size,
+                "micro_price": round(d.micro_price, 5) if d.micro_price is not None else "",
+                "ofi": round(d.ofi, 3),
+                "btc_spot": round(d.btc_live, 2) if d.btc_live is not None else "",
+                "btc_twap_60s": round(d.btc_twap_60s, 2) if d.btc_twap_60s is not None else "",
+                "btc_target": round(d.btc_ref, 2) if d.btc_ref is not None else "",
+                "btc_signed_diff": round(d.signed_btc_diff, 2) if d.signed_btc_diff is not None else "",
+                "rv_per_sqrt_sec": round(d.rv_per_sqrt_sec, 7) if d.rv_per_sqrt_sec is not None else "",
+                "model_prob": round(d.model_prob, 4) if d.model_prob is not None else "",
+                "meta_prob": round(d.meta_prob, 4) if d.meta_prob is not None else "",
+                "net_edge": round(d.net_edge, 4) if d.net_edge is not None else "",
+                "shares_requested": round(d.est_shares, 4),
+                "matched_shares": round(matched_shares, 4) if matched_shares is not None else "",
+                "usdc_amount": round(usdc_amount if usdc_amount is not None else d.stake_usdc, 4),
+                "est_fee_usdc": round(d.est_fee_usdc, 4),
+                "pnl_usdc": "",
+                "cum_pnl_today_usdc": round(cum_today, 4),
+                "order_id": order_id,
+                "status": status,
+                "reason_or_note": note,
+            }
+        )
+
+    def _write_position_close_csv(
+        self,
+        action: str,
+        pos: LivePosition,
+        exit_px: float,
+        shares: float,
+        proceeds_usdc: float,
+        exit_fee_usdc: float,
+        net_pnl: float,
+        cum_today: float,
+        order_id: str,
+        status: str,
+        note: str,
+        secs_to_close: float,
+        book: Optional[LiveBook],
+        btc_snap: Any,
+    ) -> None:
+        append_live_csv(
+            {
+                "mode": self._mode_label(),
+                "action": action,
+                "strategy": pos.entry_strategy,
+                "market_slug": pos.market_slug,
+                "condition_id": pos.condition_id,
+                "side": pos.side,
+                "token_id": pos.token_id,
+                "secs_to_close": round(max(0.0, secs_to_close), 2),
+                "price": round(exit_px, 4),
+                "bid": round(book.best_bid, 4) if (book and book.best_bid is not None) else "",
+                "ask": round(book.best_ask, 4) if (book and book.best_ask is not None) else "",
+                "spread": round(book.spread, 4) if (book and book.spread is not None) else (pos.entry_spread or ""),
+                "bid_size": book.best_bid_size if book else "",
+                "ask_size": book.best_ask_size if book else "",
+                "micro_price": round(book.micro_price, 5) if (book and book.micro_price is not None) else (pos.entry_micro_price or ""),
+                "ofi": round(book.ofi_accum, 3) if book else (pos.entry_ofi or ""),
+                "btc_spot": round(btc_snap.spot_price, 2) if (btc_snap and btc_snap.spot_price) else (pos.entry_btc_spot or ""),
+                "btc_twap_60s": round(btc_snap.twap_60s, 2) if (btc_snap and btc_snap.twap_60s) else (pos.entry_btc_twap_60s or ""),
+                "btc_target": round(pos.target_price, 2) if pos.target_price else "",
+                "btc_signed_diff": round(btc_snap.signed_diff, 2) if (btc_snap and btc_snap.signed_diff is not None) else "",
+                "rv_per_sqrt_sec": round(btc_snap.rv_60s_per_sqrt_sec, 7) if (btc_snap and btc_snap.rv_60s_per_sqrt_sec) else (pos.entry_rv_per_sqrt_sec or ""),
+                "model_prob": round(pos.entry_model_prob, 4) if pos.entry_model_prob is not None else "",
+                "meta_prob": round(pos.entry_meta_prob, 4) if pos.entry_meta_prob is not None else "",
+                "net_edge": "",
+                "shares_requested": round(pos.filled_shares, 4),
+                "matched_shares": round(shares, 4),
+                "usdc_amount": round(proceeds_usdc, 4),
+                "est_fee_usdc": round(exit_fee_usdc, 4),
+                "pnl_usdc": round(net_pnl, 4),
+                "cum_pnl_today_usdc": round(cum_today, 4),
+                "order_id": order_id,
+                "status": status,
+                "reason_or_note": note,
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # Main Loop
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _poll_interval(secs_left: Optional[float], has_pos: bool = False) -> float:
+        if secs_left is None:
+            return Config.POLL_SECONDS
+        if secs_left <= Config.FINAL_POLL_WINDOW_SEC:
+            return Config.POSITION_HOT_POLL_SEC if has_pos else Config.FINAL_POLL_SECONDS
+        if secs_left <= Config.HOT_POLL_WINDOW_SEC:
+            return Config.POSITION_HOT_POLL_SEC if has_pos else Config.HOT_POLL_SECONDS
+        return Config.POLL_SECONDS
+
+    def run(self, *, duration_minutes: Optional[float] = None, max_cycles: Optional[int] = None) -> None:
+        self.startup_checks()
+        self.btc_client.start(seed_history_sec=360)
+        self.market_ws.start()
+        self.reconciler.start()
+
+        deadline = (time.time() + duration_minutes * 60.0) if duration_minutes else None
+        cycles = 0
+        last_status_log = 0.0
+        conn_errors = 0
+        loop_errors = 0
+
+        log(
+            f"Bot started | mode={self._mode_label()} | strategy={self.strategy.name} | "
+            f"csv={Config.LIVE_TRADES_CSV}"
+        )
+        try:
+            while not self.shutdown_requested:
+                if deadline is not None and time.time() >= deadline:
+                    log("Reached configured run duration; stopping cleanly.")
+                    break
+                if max_cycles is not None and cycles >= max_cycles:
+                    break
+                cycles += 1
+
+                if not self.check_risk_limits():
+                    break
+
+                with self._state_lock:
+                    in_cd = time.time() < self.state.cooldown_until_ts
+                if in_cd:
+                    time.sleep(Config.POLL_SECONDS)
+                    continue
+
+                self.redeem_mgr.maybe_sweep()
+                pos = self.get_position()
+
+                if pos is not None:
+                    end_dt = parse_iso(pos.market_end_iso)
+                    secs_left = (end_dt - utc_now()).total_seconds()
+                    if secs_left <= -4.0:
+                        self.handle_resolved_position(pos)
+                        continue
+
+                    self.market_ws.ensure_assets_subscribed([pos.token_id])
+                    book = self.market_ws.get_live_book(pos.token_id)
+                    if book is None or (time.time() - book.last_update_ts) > Config.MAX_BOOK_AGE_SEC:
+                        book = self.trader.get_live_book_rest(pos.token_id)
+                    if book is not None:
+                        btc_snap = self.btc_client.get_market_btc_snapshot(
+                            {"start_time": end_dt - timedelta(seconds=300), "target_price": pos.target_price}
+                        )
+                        sig = self.strategy.evaluate_exit(pos, book, btc_snap, secs_left)
+                        if sig is not None:
+                            reason, exit_bid = sig
+                            self.place_exit(pos, exit_bid, book.tick_size or 0.01, reason, book=book)
+                    time.sleep(self._poll_interval(secs_left, has_pos=True))
+                    continue
+
+                # Discover active BTC 5m markets
+                raw_markets = self.gamma.get_active_btc_5m_markets()
+                conn_errors = 0
+                now_dt = utc_now()
+                markets = [
+                    m for m in (parse_gamma_btc_market(r) for r in raw_markets)
+                    if m and (m["end_time"] - now_dt).total_seconds() > 1.0
+                ]
+                if not markets:
+                    time.sleep(Config.NO_MARKETS_BACKOFF_SEC)
+                    continue
+
+                with self._state_lock:
+                    traded = set(self.state.traded_slugs)
+
+                candidates = [
+                    m for m in markets
+                    if m["slug"] not in traded and self.strategy.in_entry_window((m["end_time"] - now_dt).total_seconds())
+                ]
+                closest = min(markets, key=lambda m: (m["end_time"] - now_dt).total_seconds())
+                closest_secs = (closest["end_time"] - now_dt).total_seconds()
+
+                if not candidates:
+                    if Config.VERBOSE and (time.time() - last_status_log) >= Config.MARKETS_LOG_INTERVAL_SEC:
+                        btc_s = self.btc_client.get_market_btc_snapshot(closest)
+                        log(
+                            f"Scanning {len(markets)} active BTC 5m market(s) | next={closest['slug']} "
+                            f"closes_in={closest_secs:.0f}s | btc={btc_s.spot_price or 0:.2f} "
+                            f"twap60={btc_s.twap_60s or 0:.2f} target={btc_s.target_price or 0:.2f}"
+                        )
+                        last_status_log = time.time()
+                    time.sleep(self._poll_interval(closest_secs))
+                    continue
+
+                target_mkt = min(
+                    candidates,
+                    key=lambda m: abs((m["end_time"] - now_dt).total_seconds() - Config.ENTRY_TARGET_SEC),
+                )
+                secs_left = (target_mkt["end_time"] - utc_now()).total_seconds()
+                yb, nb, used_rest = self.fetch_market_books(target_mkt)
+
+                slug = target_mkt["slug"]
+                self._rest_fallback_streak[slug] = (self._rest_fallback_streak.get(slug, 0) + 1) if used_rest else 0
+                if (
+                    not Config.DRY_RUN
+                    and Config.ENTRY_MAX_REST_FALLBACK_STREAK > 0
+                    and self._rest_fallback_streak[slug] >= Config.ENTRY_MAX_REST_FALLBACK_STREAK
+                ):
+                    log(f"Skipping {slug}: WebSocket book degraded ({self._rest_fallback_streak[slug]} REST fallbacks)")
+                    time.sleep(self._poll_interval(secs_left))
+                    continue
+
+                if yb is None or nb is None:
+                    time.sleep(self._poll_interval(secs_left))
+                    continue
+
+                btc_snap = self.btc_client.get_market_btc_snapshot(target_mkt)
+                reasons: list[str] = []
+                decision = self.strategy.evaluate_entry(
+                    target_mkt, yb, nb, btc_snap, secs_left, fail_reasons=reasons
+                )
+                if decision is None:
+                    if Config.VERBOSE:
+                        why = reasons[0] if reasons else "filtered"
+                        log(f"Skip {slug} ({secs_left:.0f}s left): {why}")
+                    time.sleep(self._poll_interval(secs_left))
+                    continue
+
+                self.place_entry(target_mkt, decision)
+                time.sleep(self._poll_interval(secs_left, has_pos=True))
+
+        except KeyboardInterrupt:
+            log("Interrupted by user; shutting down cleanly.")
+        except requests.RequestException as e:
+            conn_errors += 1
+            audit("network_exception", error=str(e), count=conn_errors)
+            if conn_errors >= Config.MAX_CONSECUTIVE_CONNECTIVITY_FAILURES:
+                self.halt(f"connectivity failures ({conn_errors})")
+        except Exception as e:
+            loop_errors += 1
+            audit("loop_exception", error=str(e), count=loop_errors)
+            if loop_errors >= Config.MAX_MAIN_LOOP_EXCEPTIONS:
+                self.halt(f"unexpected exceptions ({loop_errors}): {e}")
+        finally:
+            self.reconciler.stop()
+            self.market_ws.stop()
+            self.btc_client.stop()
+            with self._state_lock:
+                log(
+                    f"Shutdown summary | PnL today: {self.state.realized_pnl_today:+.2f} USDC | "
+                    f"PnL total: {self.state.realized_pnl_total:+.2f} USDC | CSV: {Config.LIVE_TRADES_CSV}"
+                )

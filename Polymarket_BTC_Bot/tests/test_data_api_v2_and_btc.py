@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+from pm_bot.clients.btc_price_client import BtcPriceClient
+from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
+from pm_bot.utils import normalize_epoch_sec
+
+
+def test_microsecond_and_millisecond_timestamp_normalization():
+    # Post-Jan-2025 Binance Vision microsecond timestamp
+    assert int(normalize_epoch_sec(1735689600000000)) == 1735689600
+    # Classic REST millisecond timestamp
+    assert int(normalize_epoch_sec(1735689600000)) == 1735689600
+    # Polymarket v2 epoch second timestamp
+    assert int(normalize_epoch_sec(1735689600)) == 1735689600
+
+
+def test_binance_1s_kline_parser_and_twap_rv():
+    rows = []
+    base_us = 1764800000 * 1_000_000
+    for i in range(120):
+        px = 85000.0 + (i * 0.5)
+        rows.append([
+            base_us + i * 1_000_000,
+            str(px), str(px + 1), str(px - 1), str(px),
+            "0.5", base_us + i * 1_000_000 + 999999, "42500", "12", "0.25", "21250", "0",
+        ])
+    df = BtcPriceClient.parse_kline_rows_to_df(rows, symbol="BTCUSDC")
+    enriched = BtcPriceClient.enrich_1s_features(df)
+    assert len(enriched) == 120
+    assert "twap_60s" in enriched.columns
+    assert "rv_60s_per_sqrt_sec" in enriched.columns
+    # Last 60 closes are 85000 + 0.5 * [60..119] => mean = 85000 + 0.5 * 89.5 = 85044.75
+    assert abs(float(enriched.iloc[-1]["twap_60s"]) - 85044.75) < 1e-6
+    assert float(enriched.iloc[-1]["rv_60s_per_sqrt_sec"]) > 0.0
+
+
+def test_data_api_v2_cursor_pagination(monkeypatch):
+    client = PolymarketDataApiV2Client()
+    pages = {
+        None: {
+            "data": [
+                {"condition_id": "0xabc", "token_id": "1", "side": "BUY", "price": 0.62, "size": 25, "timestamp": 1764800250},
+                {"condition_id": "0xabc", "token_id": "1", "side": "BUY", "price": 0.58, "size": 10, "timestamp": 1764800200},
+            ],
+            "pagination": {"has_more": True, "next_cursor": "CUR_PAGE_2"},
+        },
+        "CUR_PAGE_2": {
+            "data": [
+                {"condition_id": "0xabc", "token_id": "2", "side": "SELL", "price": 0.45, "size": 15, "timestamp": 1764800100},
+            ],
+            "pagination": {"has_more": False, "next_cursor": None},
+        },
+    }
+
+    seen_params = []
+
+    def fake_get(path, params=None, retries=4):
+        assert path == "/trades"
+        assert "offset" not in (params or {})  # Retired v1 offset must never be sent!
+        assert params["condition"] == "0xabc"
+        seen_params.append(dict(params))
+        return pages[params.get("cursor")]
+
+    monkeypatch.setattr(client, "_get", fake_get)
+    trades = client.fetch_market_trades("0xabc", min_ts_sec=1764800050)
+    assert len(trades) == 3
+    # Sorted oldest -> newest for chronological tick replay
+    assert [t["timestamp"] for t in trades] == [1764800100, 1764800200, 1764800250]
+    assert seen_params[1]["cursor"] == "CUR_PAGE_2"
+    assert "limit" not in seen_params[1]  # v2 cursor carries its own page size
