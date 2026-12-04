@@ -66,30 +66,44 @@ class BtcPriceClient:
         self._use_polybolt = bool(use_polybolt if use_polybolt is not None else Config.USE_POLYBOLT_WS)
         self._stop_event = threading.Event()
         self._ws_thread: Optional[threading.Thread] = None
+        self._poller_thread: Optional[threading.Thread] = None
+        self._last_topup_ts: float = 0.0
         self._ws: Any = None
 
     # ------------------------------------------------------------------
     # Live lifecycle
     # ------------------------------------------------------------------
 
-    def start(self, seed_history_sec: int = 900) -> None:
-        """Seed recent 1s BTC history (15m for 15s ADX/BB + 300s RV) and optionally start PolyBolt WebSocket."""
+    def start(self, seed_history_sec: int = 900, start_background_poller: bool = True) -> None:
+        """
+        Seed recent 1s BTC history (15m for 15s ADX/BB + 300s RV), start the continuous 1-second
+        background BTC sampler/gap-healer, and optionally start PolyBolt WebSocket.
+        """
+        self._stop_event.clear()
         try:
             now_dt = datetime.now(timezone.utc)
             df = self.fetch_klines_1s_rest(now_dt - timedelta(seconds=seed_history_sec), now_dt)
             if not df.empty:
                 with self._lock:
-                    for row in df.itertuples(index=False):
-                        self._sec_buffer.append((int(row.ts_utc_sec), float(row.close)))
+                    self._merge_kline_df_unlocked(df)
                     self._last_spot = float(df.iloc[-1]["close"])
                     self._last_spot_ts = float(df.iloc[-1]["ts_utc_sec"])
                     self._last_spot_src = f"binance_1s_seed({self.symbol})"
+                    self._last_topup_ts = time.time()
         except Exception as e:
             audit("btc_seed_warning", error=str(e))
 
         if self._use_polybolt and self._polybolt_creds and self._polybolt_creds.get("api_key"):
-            self._ws_thread = threading.Thread(target=self._run_polybolt_ws, daemon=True)
+            self._ws_thread = threading.Thread(target=self._run_polybolt_ws, name="polybolt-btc-ws", daemon=True)
             self._ws_thread.start()
+
+        if start_background_poller and (self._poller_thread is None or not self._poller_thread.is_alive()):
+            self._poller_thread = threading.Thread(
+                target=self._run_binance_1s_poller,
+                name="binance-1s-btc-poller",
+                daemon=True,
+            )
+            self._poller_thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -98,6 +112,82 @@ class BtcPriceClient:
                 self._ws.close()
         except Exception:
             pass
+        if self._poller_thread is not None and self._poller_thread.is_alive():
+            self._poller_thread.join(timeout=2.0)
+
+    def _run_binance_1s_poller(self) -> None:
+        """
+        Dedicated 1-second background thread keeping `_sec_buffer` continuously populated
+        for `rv_60s`, `rv_300s`, 60s TWAP, and `15s` BB/ADX bars even when the main loop
+        is sleeping between market windows or running in unauthenticated Dry-Run mode.
+        Uses its own `requests.Session` for full thread safety.
+        """
+        poll_session = requests.Session()
+        poll_session.headers.update({"Accept": "application/json", "User-Agent": "PolymarketBTCBot/2.0-Poller"})
+
+        def _poll_get(path: str, params: dict[str, Any], timeout: float = 3.5) -> Any:
+            for base in Config.BINANCE_API_BASES:
+                try:
+                    r = poll_session.get(f"{base}{path}", params=params, timeout=timeout)
+                    if r.status_code in (451, 403):
+                        continue
+                    r.raise_for_status()
+                    return r.json()
+                except requests.RequestException:
+                    continue
+            return None
+
+        try:
+            while not self._stop_event.wait(1.0):
+                now_ts = time.time()
+                now_sec = int(now_ts)
+                with self._lock:
+                    pb_fresh = (
+                        self._last_spot_src == "polybolt_btcusd"
+                        and (now_ts - self._last_spot_ts) <= 2.5
+                    )
+                    last_buf_sec = self._sec_buffer[-1][0] if self._sec_buffer else 0
+
+                if pb_fresh:
+                    continue
+
+                gap_sec = (now_sec - last_buf_sec) if last_buf_sec > 0 else 120
+                if gap_sec >= 5:
+                    limit = min(1000, max(60, gap_sec + 5))
+                    for sym in dict.fromkeys([self.symbol, "BTCUSDT"]):
+                        rows = _poll_get(
+                            "/api/v3/klines",
+                            {"symbol": sym, "interval": "1s", "limit": limit},
+                            timeout=5.0,
+                        )
+                        if isinstance(rows, list) and rows:
+                            df = self.parse_kline_rows_to_df(rows, symbol=sym)
+                            if not df.empty:
+                                with self._lock:
+                                    self._merge_kline_df_unlocked(df)
+                                    self._last_spot = float(df.iloc[-1]["close"])
+                                    self._last_spot_ts = time.time()
+                                    self._last_spot_src = f"binance_1s_kline({sym})"
+                                    self._last_topup_ts = self._last_spot_ts
+                                break
+
+                # Always sample current top-of-book mid for the live second
+                for sym in dict.fromkeys([self.symbol, "BTCUSDT"]):
+                    data = _poll_get("/api/v3/ticker/bookTicker", {"symbol": sym}, timeout=3.0)
+                    if isinstance(data, dict):
+                        bid = sf(data.get("bidPrice"))
+                        ask = sf(data.get("askPrice"))
+                        if bid and ask and bid > 0 and ask >= bid:
+                            mid = 0.5 * (bid + ask)
+                            ts_now = time.time()
+                            with self._lock:
+                                self._last_spot = mid
+                                self._last_spot_ts = ts_now
+                                self._last_spot_src = f"binance_book_mid({sym})"
+                                self._append_sec_sample_unlocked(int(ts_now), mid)
+                            break
+        finally:
+            poll_session.close()
 
     def _run_polybolt_ws(self) -> None:
         """Connect to Polymarket PolyBolt v2 (`wss://ws-live-v2.polymarket.com/ws`) for `btcusd` + 60s TWAP."""
@@ -176,6 +266,16 @@ class BtcPriceClient:
         elif not self._sec_buffer or ts_sec > self._sec_buffer[-1][0]:
             self._sec_buffer.append((ts_sec, price))
 
+    def _merge_kline_df_unlocked(self, df: pd.DataFrame) -> None:
+        """Merge backfilled 1s klines into `_sec_buffer` in sorted timestamp order (healing any gaps)."""
+        merged = {t: p for (t, p) in self._sec_buffer}
+        for r in df.itertuples(index=False):
+            merged[int(r.ts_utc_sec)] = float(r.close)
+        maxlen = self._sec_buffer.maxlen or 1800
+        ordered = sorted(merged.items())[-maxlen:]
+        self._sec_buffer.clear()
+        self._sec_buffer.extend(ordered)
+
     # ------------------------------------------------------------------
     # Live spot, TWAP & Realised Volatility queries
     # ------------------------------------------------------------------
@@ -227,21 +327,11 @@ class BtcPriceClient:
         with self._lock:
             return self._last_spot, self._last_spot_src
 
-    def get_rolling_twap_and_rv(self, window_sec: int = 60) -> tuple[Optional[float], Optional[float]]:
-        """
-        Compute rolling `window_sec` TWAP and 1-second realised volatility (per sqrt-second)
-        from the live 1s buffer (preferring PolyBolt 60s TWAP if fresh).
-        """
-        now_ts = time.time()
-        with self._lock:
-            pb_twap = (
-                self._polybolt_twap_60s
-                if (window_sec == 60 and self._polybolt_twap_60s and (now_ts - self._polybolt_twap_ts) <= 5.0)
-                else None
-            )
-            cutoff = int(now_ts) - window_sec
-            recent = [(t, p) for (t, p) in self._sec_buffer if t >= cutoff and p > 0]
-
+    @staticmethod
+    def _calc_twap_and_rv(
+        recent: list[tuple[int, float]],
+        pb_twap: Optional[float],
+    ) -> tuple[Optional[float], Optional[float]]:
         twap = pb_twap
         if twap is None and recent:
             twap = sum(p for _, p in recent) / len(recent)
@@ -258,6 +348,46 @@ class BtcPriceClient:
                     dt_count += 1
             if dt_count >= 5:
                 rv_per_sqrt_sec = math.sqrt(sq_sum / dt_count)
+        return twap, rv_per_sqrt_sec
+
+    def get_rolling_twap_and_rv(
+        self,
+        window_sec: int = 60,
+        *,
+        allow_rest_topup: bool = True,
+    ) -> tuple[Optional[float], Optional[float]]:
+        """
+        Compute rolling `window_sec` TWAP and 1-second realised volatility (per sqrt-second)
+        from the live 1s buffer (preferring PolyBolt 60s TWAP if fresh, and self-healing via
+        REST 1s klines if the local buffer is sparse).
+        """
+        now_ts = time.time()
+        with self._lock:
+            pb_twap = (
+                self._polybolt_twap_60s
+                if (window_sec == 60 and self._polybolt_twap_60s and (now_ts - self._polybolt_twap_ts) <= 5.0)
+                else None
+            )
+            cutoff = int(now_ts) - window_sec
+            recent = [(t, p) for (t, p) in self._sec_buffer if t >= cutoff and p > 0]
+            can_topup = allow_rest_topup and (now_ts - self._last_topup_ts) >= 5.0
+
+        twap, rv_per_sqrt_sec = self._calc_twap_and_rv(recent, pb_twap)
+        if rv_per_sqrt_sec is None and can_topup:
+            with self._lock:
+                self._last_topup_ts = now_ts
+            try:
+                now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+                span = max(window_sec + 15, 120)
+                df = self.fetch_klines_1s_rest(now_dt - timedelta(seconds=span), now_dt)
+                if not df.empty:
+                    with self._lock:
+                        self._merge_kline_df_unlocked(df)
+                        cutoff_retry = int(time.time()) - window_sec
+                        recent = [(t, p) for (t, p) in self._sec_buffer if t >= cutoff_retry and p > 0]
+                    twap, rv_per_sqrt_sec = self._calc_twap_and_rv(recent, pb_twap)
+            except Exception:
+                pass
 
         return twap, rv_per_sqrt_sec
 
@@ -416,9 +546,9 @@ class BtcPriceClient:
             )
             if len(bars15) >= 25:
                 st15 = self._dmi_bb_from_ohlc(
-                    bars15["high"].to_numpy(float),
-                    bars15["low"].to_numpy(float),
-                    bars15["close"].to_numpy(float),
+                    bars15["high"].to_numpy(dtype=float, copy=True),
+                    bars15["low"].to_numpy(dtype=float, copy=True),
+                    bars15["close"].to_numpy(dtype=float, copy=True),
                     adx_len=10,
                     bb_len=20,
                 )

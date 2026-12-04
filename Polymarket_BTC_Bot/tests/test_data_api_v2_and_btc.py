@@ -107,3 +107,101 @@ def test_gamma_deterministic_closed_slug_discovery_and_24h_start_date_guard(monk
     assert int(m["start_time"].timestamp()) == 1775181000  # Exact 300s window, NOT 24h-early startDate!
     assert m["winning"] == "yes"
 
+
+def test_btc_self_healing_rv_and_out_of_order_kline_merge(monkeypatch):
+    import time
+    import pandas as pd
+
+    btc = BtcPriceClient(symbol="BTCUSDC", use_polybolt=False)
+    now_sec = int(time.time())
+    # Simulate a sparse buffer (only 2 samples 20s apart, which previously yielded rv_60s=None)
+    btc._sec_buffer.append((now_sec - 25, 51000.0))
+    btc._sec_buffer.append((now_sec - 1, 51015.0))
+
+    calls = []
+
+    def fake_fetch_klines(start_dt, end_dt, symbol=None):
+        calls.append((start_dt, end_dt))
+        pts = [
+            {"ts_utc_sec": now_sec - 40 + i, "close": 51000.0 + (i % 5) * 2.5}
+            for i in range(40)
+        ]
+        return pd.DataFrame(pts)
+
+    monkeypatch.setattr(btc, "fetch_klines_1s_rest", fake_fetch_klines)
+    twap, rv = btc.get_rolling_twap_and_rv(window_sec=60)
+    assert len(calls) == 1
+    assert twap is not None and twap > 50990.0
+    assert rv is not None and rv > 0.0
+    # Ensure out-of-order merge healed the gap cleanly in strictly ascending timestamp order
+    secs = [t for (t, _) in btc._sec_buffer]
+    assert secs == sorted(set(secs))
+    assert len(secs) >= 40
+
+
+def test_gamma_active_markets_ttl_cache(monkeypatch):
+    import time
+    from datetime import datetime, timezone
+    from pm_bot.clients.gamma_client import GammaClient, utc_5m_window_end_ts
+
+    gamma = GammaClient()
+    end_ts = utc_5m_window_end_ts(int(time.time()))
+    start_ts = end_ts - 300
+    end_iso = datetime.fromtimestamp(end_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    http_hits = 0
+
+    def fake_get_by_slug(slug, *, include_closed=True):
+        nonlocal http_hits
+        http_hits += 1
+        if slug.endswith(str(start_ts)):
+            return {
+                "id": "m1",
+                "conditionId": "0xc1",
+                "slug": slug,
+                "endDate": end_iso,
+                "closed": False,
+            }
+        return None
+
+    monkeypatch.setattr(gamma, "get_market_by_slug", fake_get_by_slug)
+    first = gamma.get_active_btc_5m_markets(cache_ttl_sec=20.0)
+    hits_after_first = http_hits
+    second = gamma.get_active_btc_5m_markets(cache_ttl_sec=20.0)
+    assert len(first) == 1 and len(second) == 1
+    assert http_hits == hits_after_first  # 0 extra HTTP calls on hot-window cache hit!
+
+
+def test_market_ws_price_change_and_tick_size_change_guard():
+    from pm_bot.clients.clob_ws import MarketWsClient
+
+    ws = MarketWsClient()
+    # 1. `tick_size_change` on an uninitialized token must NOT mark `last_update_ts` fresh
+    ws._handle_msg({
+        "event_type": "tick_size_change",
+        "asset_id": "tok_yes",
+        "new_tick_size": "0.001",
+        "timestamp": "1796396935",
+    })
+    b0 = ws.get_live_book("tok_yes")
+    assert b0 is not None
+    assert b0.midpoint is None
+    assert b0.tick_size == 0.001
+    assert b0.last_update_ts == 0.0  # Ensures REST fallback is NOT skipped!
+
+    # 2. Polymarket `price_change` nested `price_changes` list updates top-of-book & timestamp
+    ws._handle_msg({
+        "event_type": "price_change",
+        "market": "0xcond",
+        "price_changes": [
+            {"asset_id": "tok_yes", "best_bid": "0.48", "best_ask": "0.51", "side": "BUY"},
+        ],
+        "timestamp": "1796396936",
+    })
+    b1 = ws.get_live_book("tok_yes")
+    assert b1 is not None
+    assert b1.best_bid == 0.48 and b1.best_ask == 0.51
+    assert abs((b1.midpoint or 0.0) - 0.495) < 1e-9
+    assert b1.last_update_ts > 0.0
+
+

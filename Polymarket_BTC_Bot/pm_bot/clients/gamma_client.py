@@ -37,6 +37,9 @@ class GammaClient:
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
         self.session.headers.update({"Accept": "application/json", "User-Agent": "Mozilla/5.0"})
+        self._active_cache: list[tuple[int, dict[str, Any]]] = []
+        self._active_cache_ts: float = 0.0
+        self._active_cache_window_end: int = 0
 
     def _get(
         self,
@@ -96,17 +99,34 @@ class GammaClient:
                 return batch[0]
         return None
 
-    def get_active_btc_5m_markets(self) -> list[dict[str, Any]]:
+    def get_active_btc_5m_markets(
+        self,
+        *,
+        cache_ttl_sec: float = 20.0,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
         """
         Discover currently open + upcoming BTC 5m markets via deterministic UTC 300s slugs.
-        Checks `i in range(-2, 5)` around current_end so both `window_start` (`t_end - 300`)
-        and `window_end` slug conventions are covered seamlessly.
+        Caches discovered open markets for `cache_ttl_sec` (auto-invalidating on 5m window
+        rollovers) so hot-window order-book evaluations run in 0ms without Gamma HTTP lag.
         """
-        now_ts = int(time.time())
+        now_f = time.time()
+        now_ts = int(now_f)
         current_end = utc_5m_window_end_ts(now_ts)
-        dedup: dict[str, dict[str, Any]] = {}
 
-        for i in range(-2, 5):
+        if (
+            not force_refresh
+            and cache_ttl_sec > 0
+            and self._active_cache
+            and current_end == self._active_cache_window_end
+            and (now_f - self._active_cache_ts) < cache_ttl_sec
+        ):
+            still_open = [m for (end_ts, m) in self._active_cache if end_ts > now_ts]
+            if still_open:
+                return still_open
+
+        dedup: dict[str, tuple[int, dict[str, Any]]] = {}
+        for i in range(-1, 5):
             boundary_ts = current_end + i * Config.BTC_5M_WINDOW_SEC
             slug = f"{Config.MARKET_SLUG_PREFIX}-{boundary_ts}"
             m = self.get_market_by_slug(slug, include_closed=False)
@@ -123,10 +143,13 @@ class GammaClient:
                 continue
             key = str(m.get("id") or m.get("conditionId") or m.get("slug") or "")
             if key:
-                dedup[key] = m
-            time.sleep(0.04)
+                dedup[key] = (market_end_ts, m)
+            time.sleep(0.02)
 
-        return list(dedup.values())
+        self._active_cache = list(dedup.values())
+        self._active_cache_ts = time.time()
+        self._active_cache_window_end = current_end
+        return [m for (_, m) in self._active_cache]
 
     def get_closed_btc_5m_markets(
         self,

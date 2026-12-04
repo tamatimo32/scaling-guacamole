@@ -129,6 +129,17 @@ class MarketWsClient:
             except Exception as e:
                 audit("market_ws_subscribe_error", token_ids=missing, error=str(e))
 
+    def prune_stale_tokens(self, keep_token_ids: set[str], max_cached_tokens: int = 40) -> None:
+        """Bound memory & reconnect subscription payload over multi-day continuous runs."""
+        with self.ws_lock:
+            if len(self.subscribed_token_ids) <= max_cached_tokens:
+                return
+            keep = {str(t) for t in keep_token_ids if t}
+            stale = self.subscribed_token_ids - keep
+            for tid in stale:
+                self.books.pop(tid, None)
+            self.subscribed_token_ids &= keep
+
     def _initial_payload(self) -> dict[str, Any]:
         return {
             "assets_ids": sorted(self.subscribed_token_ids),
@@ -246,10 +257,17 @@ class MarketWsClient:
                 book = LiveBook(token_id=tid)
                 self.books[tid] = book
 
-            new_bid = sf(best_bid, book.best_bid)
-            new_ask = sf(best_ask, book.best_ask)
-            new_bid_sz = best_bid_size if best_bid_size is not None else book.best_bid_size
-            new_ask_sz = best_ask_size if best_ask_size is not None else book.best_ask_size
+            if event_type == "book":
+                # Full L2 snapshot: empty side genuinely means None (do not carry over stale quote)
+                new_bid = sf(best_bid)
+                new_ask = sf(best_ask)
+                new_bid_sz = best_bid_size
+                new_ask_sz = best_ask_size
+            else:
+                new_bid = sf(best_bid, book.best_bid)
+                new_ask = sf(best_ask, book.best_ask)
+                new_bid_sz = best_bid_size if best_bid_size is not None else book.best_bid_size
+                new_ask_sz = best_ask_size if best_ask_size is not None else book.best_ask_size
 
             # Cont, Stoikov & Talreja Level-1 Order Flow Imbalance (OFI) step with decay
             ofi_delta = 0.0
@@ -279,8 +297,12 @@ class MarketWsClient:
             book.best_bid_size = new_bid_sz
             book.best_ask_size = new_ask_sz
             book.tick_size = sf(tick_size, book.tick_size) or 0.01
-            ts_val = normalize_epoch_sec(event_ts)
-            book.last_update_ts = ts_val if ts_val > 0 else time.time()
+            # Do not mark an uninitialized book fresh on metadata-only events (`tick_size_change`),
+            # otherwise `fetch_market_books` would skip the REST snapshot fallback.
+            has_quote_update = (best_bid is not None) or (best_ask is not None) or (event_type == "book")
+            if has_quote_update or (book.best_bid is not None and book.best_ask is not None):
+                ts_val = normalize_epoch_sec(event_ts)
+                book.last_update_ts = ts_val if ts_val > 0 else time.time()
             book.source_event = event_type
             self.last_book_ts = time.time()
             self.stale_resubscribe_count = 0
@@ -319,6 +341,24 @@ class MarketWsClient:
                         tid, bb, ba, ev.get("tick_size"), "book",
                         ev.get("timestamp") or ev.get("ts"), bsz, asz
                     )
+            elif ev_type == "price_change" or isinstance(ev.get("price_changes") or ev.get("changes"), list):
+                fallback_targets = self._extract_targets(ev)
+                ev_ts = ev.get("timestamp") or ev.get("ts")
+                for pc in (ev.get("price_changes") or ev.get("changes") or []):
+                    if not isinstance(pc, dict):
+                        continue
+                    if "best_bid" not in pc and "best_ask" not in pc:
+                        continue
+                    pc_targets = self._extract_targets(pc) or fallback_targets
+                    for tid in pc_targets:
+                        self._upsert_book(
+                            tid,
+                            pc.get("best_bid"),
+                            pc.get("best_ask"),
+                            pc.get("tick_size") or ev.get("tick_size"),
+                            "price_change",
+                            pc.get("timestamp") or ev_ts,
+                        )
             elif ev_type in {"best_bid_ask", "tick_size_change"} or ("best_bid" in ev or "best_ask" in ev):
                 targets = self._extract_targets(ev)
                 for tid in targets:
