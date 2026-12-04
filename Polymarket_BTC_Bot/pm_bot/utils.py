@@ -7,7 +7,7 @@ import math
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from dateutil import parser as dateparser
@@ -163,31 +163,29 @@ def parse_gamma_btc_market(raw: dict[str, Any], slug_prefix: str | None = None) 
             return None
 
         end_raw = raw.get("endDate") or raw.get("endDateIso")
-        if not end_raw:
-            return None
-        end_time = parse_iso(str(end_raw))
+        end_time: Optional[datetime] = parse_iso(str(end_raw)) if end_raw else None
 
-        start_raw = raw.get("eventStartTime") or raw.get("startTime") or raw.get("startDate")
-        if start_raw:
-            start_time = parse_iso(str(start_raw))
-        elif slug.startswith(f"{prefix}-"):
-            try:
-                end_epoch = int(slug.split("-")[-1])
-                end_time = datetime.fromtimestamp(end_epoch, tz=timezone.utc)
-                start_time = datetime.fromtimestamp(end_epoch - Config.BTC_5M_WINDOW_SEC, tz=timezone.utc)
-            except Exception:
-                start_time = datetime.fromtimestamp(end_time.timestamp() - Config.BTC_5M_WINDOW_SEC, tz=timezone.utc)
+        # On Polymarket `btc-updown-5m-{unix_ts}`, `endDate` is the authoritative close timestamp
+        # (`slug_ts + 300`), while `startDate` is often market-creation time (~24h earlier).
+        if end_time is not None and slug.startswith("btc-updown-5m-"):
+            start_time = end_time - timedelta(seconds=Config.BTC_5M_WINDOW_SEC)
+        elif end_time is None and slug.startswith(f"{prefix}-"):
+            slug_epoch = int(slug.split("-")[-1])
+            start_time = datetime.fromtimestamp(slug_epoch, tz=timezone.utc)
+            end_time = start_time + timedelta(seconds=Config.BTC_5M_WINDOW_SEC)
+        elif end_time is not None:
+            ev_start = raw.get("eventStartTime") or raw.get("startTime")
+            if ev_start:
+                cand = parse_iso(str(ev_start))
+                # Guard against 24h-early creation timestamps on 5-minute markets
+                if 60 <= (end_time - cand).total_seconds() <= 900:
+                    start_time = cand
+                else:
+                    start_time = end_time - timedelta(seconds=Config.BTC_5M_WINDOW_SEC)
+            else:
+                start_time = end_time - timedelta(seconds=Config.BTC_5M_WINDOW_SEC)
         else:
-            start_time = datetime.fromtimestamp(end_time.timestamp() - Config.BTC_5M_WINDOW_SEC, tz=timezone.utc)
-
-        # For btc-updown-5m-{unix_end}, ensure exact 300s window start
-        if slug.startswith("btc-updown-5m-"):
-            try:
-                end_epoch = int(slug.split("-")[-1])
-                end_time = datetime.fromtimestamp(end_epoch, tz=timezone.utc)
-                start_time = datetime.fromtimestamp(end_epoch - 300, tz=timezone.utc)
-            except Exception:
-                pass
+            return None
 
         target_price = extract_btc_target_price(raw, question)
 
@@ -203,8 +201,12 @@ def parse_gamma_btc_market(raw: dict[str, Any], slug_prefix: str | None = None) 
             elif outcome in {"no", "down"} and tid:
                 token_map["no"] = {"token_id": str(tid), "price": px}
 
-        # Polymarket Protocol v2 positionIds vs v1 clobTokenIds
-        token_ids = parse_maybe_json(raw.get("clobTokenIds"), []) or parse_maybe_json(raw.get("positionIds"), [])
+        # Polymarket Protocol v2 uses `positionIds` when `version` is 2/"v2"; CTF v1 uses `clobTokenIds`
+        ver = str(raw.get("version") or "").strip().lower()
+        if ver in {"2", "v2"}:
+            token_ids = parse_maybe_json(raw.get("positionIds"), []) or parse_maybe_json(raw.get("clobTokenIds"), [])
+        else:
+            token_ids = parse_maybe_json(raw.get("clobTokenIds"), []) or parse_maybe_json(raw.get("positionIds"), [])
         outcomes = parse_maybe_json(raw.get("outcomes"), [])
         outcome_prices = parse_maybe_json(raw.get("outcomePrices"), [])
 

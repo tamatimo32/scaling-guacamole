@@ -29,7 +29,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from dateutil import parser as dateparser
 from pm_bot.config import Config
-from pm_bot.data_pipeline.historical_fetcher import REGIME_DEFAULT_START_UTC, run_historical_download
+from pm_bot.data_pipeline.historical_fetcher import DEFAULT_HIST_DAYS, run_historical_download
 from pm_bot.data_pipeline.live_book_recorder import run_live_l2_recorder
 
 
@@ -46,9 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--days",
         type=float,
         default=None,
-        help="Lookback window in days (e.g. `--days 3` or `--days 13`). Defaults to post-Nov-21-2026 regime.",
+        help=f"Lookback window in days (default: {DEFAULT_HIST_DAYS:g} day = 288 5m markets; pass e.g. `--days 7`).",
     )
-    p.add_argument("--start-date", type=str, default=None, help="Explicit UTC start ISO date (e.g. 2026-11-21)")
+    p.add_argument("--start-date", type=str, default=None, help="Explicit UTC start ISO date (e.g. 2026-04-01)")
     p.add_argument("--end-date", type=str, default=None, help="Explicit UTC end ISO date (defaults to now)")
     p.add_argument("--symbol", type=str, default=Config.BTC_SYMBOL, help="Binance spot symbol (`BTCUSDC` or `BTCUSDT`)")
     p.add_argument("--no-panel", action="store_true", help="Skip building merged `synced_1s_panel.csv`")
@@ -77,10 +77,7 @@ def main() -> int:
     s_dt = _parse_utc(args.start_date) if args.start_date else None
     e_dt = _parse_utc(args.end_date) if args.end_date else None
     if s_dt is None and args.days is None:
-        print(
-            f"Using recommended post-regime-break start date: {REGIME_DEFAULT_START_UTC.strftime('%Y-%m-%d %H:%M UTC')} "
-            "(pass `--days N` to customize)."
-        )
+        print(f"No `--days` specified — downloading last {DEFAULT_HIST_DAYS:g} day(s) (~{int(DEFAULT_HIST_DAYS * 288)} 5m markets).")
 
     outputs = run_historical_download(
         start_dt=s_dt,
