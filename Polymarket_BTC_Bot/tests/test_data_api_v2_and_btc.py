@@ -68,3 +68,42 @@ def test_data_api_v2_cursor_pagination(monkeypatch):
     assert [t["timestamp"] for t in trades] == [1764800100, 1764800200, 1764800250]
     assert seen_params[1]["cursor"] == "CUR_PAGE_2"
     assert "limit" not in seen_params[1]  # v2 cursor carries its own page size
+
+
+def test_gamma_deterministic_closed_slug_discovery_and_24h_start_date_guard(monkeypatch):
+    from datetime import datetime, timezone
+    from pm_bot.clients.gamma_client import GammaClient
+
+    gamma = GammaClient()
+    # Real Polymarket shape: slug uses window START (1775181000), endDate is +300s (1775181300),
+    # while startDate is 24h earlier when the market object was created.
+    mock_markets = {
+        "/markets/slug/btc-updown-5m-1775181000": {
+            "id": "9991",
+            "conditionId": "0xcond9991",
+            "slug": "btc-updown-5m-1775181000",
+            "question": "Bitcoin Up or Down - April 2, 9:50PM-9:55PM ET",
+            "startDate": "2026-04-02T01:58:12Z",
+            "endDate": "2026-04-03T01:55:00Z",
+            "closed": True,
+            "outcomes": '["Up", "Down"]',
+            "outcomePrices": '["1", "0"]',
+            "clobTokenIds": '["tok_up", "tok_down"]',
+        }
+    }
+
+    def fake_get(path, params=None, retries=3, allow_404=False):
+        return mock_markets.get(path)
+
+    monkeypatch.setattr(gamma, "_get", fake_get)
+    found = gamma.get_closed_btc_5m_markets(
+        end_after=datetime.fromtimestamp(1775181000, tz=timezone.utc),
+        end_before=datetime.fromtimestamp(1775181600, tz=timezone.utc),
+        show_progress=False,
+    )
+    assert len(found) == 1
+    m = found[0]
+    assert int(m["end_time"].timestamp()) == 1775181300
+    assert int(m["start_time"].timestamp()) == 1775181000  # Exact 300s window, NOT 24h-early startDate!
+    assert m["winning"] == "yes"
+
