@@ -130,3 +130,10 @@ def test_bb_adx_strategy_and_wilder_dmi_causal_bars(monkeypatch):
     assert dec is not None
     assert dec.side == "yes"
     assert dec.net_edge is not None and dec.net_edge >= 0.05
+
+    # Verify fixed $10 stake when QUANT_USE_KELLY_SIZING is disabled (e.g. via --stake 10)
+    monkeypatch.setattr(Config, "QUANT_USE_KELLY_SIZING", False)
+    monkeypatch.setattr(Config, "STAKE_USDC", 10.0)
+    dec_fixed = strat.evaluate_entry(market, yes_book, no_book, btc, secs_to_close=75.0)
+    assert dec_fixed is not None
+    assert dec_fixed.stake_usdc == 10.0

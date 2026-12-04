@@ -76,7 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Active strategy: 'classic', 'quant' (Pure Math TWAP+OFI), or 'bb_adx' (Multi-TF BB+Wilder ADX/DI)",
     )
-    p.add_argument("--stake", type=float, default=None, help="Override STAKE_USDC per trade")
+    p.add_argument("--stake", type=float, default=None, help="Override STAKE_USDC per trade (disables Kelly sizing unless --kelly is passed)")
+    p.add_argument("--kelly", action="store_true", help="Keep fractional Kelly sizing active even when --stake is set")
+    p.add_argument("--no-kelly", action="store_true", help="Force fixed STAKE_USDC sizing on quant / bb_adx strategies")
     p.add_argument("--entry-min-sec", type=float, default=None, help="Min seconds before close to enter (e.g. 25)")
     p.add_argument("--entry-max-sec", type=float, default=None, help="Max seconds before close to enter (e.g. 65)")
     p.add_argument("--min-price", type=float, default=None, help="Minimum share price gate (e.g. 0.52)")
@@ -112,6 +114,12 @@ def main() -> int:
         Config.ACTIVE_STRATEGY = args.strategy
     if args.stake is not None:
         Config.STAKE_USDC = args.stake
+        if not args.kelly:
+            Config.QUANT_USE_KELLY_SIZING = False
+    if args.no_kelly:
+        Config.QUANT_USE_KELLY_SIZING = False
+    elif args.kelly:
+        Config.QUANT_USE_KELLY_SIZING = True
     if args.entry_min_sec is not None:
         Config.ENTRY_WINDOW_MIN_SEC = args.entry_min_sec
     if args.entry_max_sec is not None:
