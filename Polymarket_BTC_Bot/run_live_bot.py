@@ -58,8 +58,9 @@ def reset_halt() -> int:
         data = json.loads(p.read_text(encoding="utf-8"))
         data["halted"] = False
         data["halt_reason"] = ""
+        data["consecutive_losses"] = 0
         p.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        log(f"Cleared halt flag in {p}")
+        log(f"Cleared halt flag and reset consecutive_losses in {p}")
     else:
         log(f"No state file at {p}; nothing to reset.")
     return 0
@@ -101,6 +102,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
 
+    if args.dry_run:
+        Config.set_dry_run(True)
+    elif args.live:
+        Config.set_dry_run(False)
+    else:
+        Config.set_dry_run(Config.DRY_RUN)
+
     if args.status:
         return show_status()
     if args.reset_halt:
@@ -115,11 +123,6 @@ def main() -> int:
 
     if args.no_telegram:
         Config.TELEGRAM_ENABLED = False
-
-    if args.dry_run:
-        Config.DRY_RUN = True
-    elif args.live:
-        Config.DRY_RUN = False
 
     if args.strategy is not None:
         Config.ACTIVE_STRATEGY = args.strategy

@@ -114,12 +114,22 @@ class TelegramNotifier:
     # Structured Event Formatters
     # ------------------------------------------------------------------
 
-    def notify_startup(self, *, mode: str, strategy: str, stake_desc: str, csv_path: str) -> None:
+    def notify_startup(
+        self,
+        *,
+        mode: str,
+        strategy: str,
+        stake_desc: str,
+        csv_path: str,
+        extra_info: Optional[str] = None,
+    ) -> None:
+        extra_block = f"{extra_info}\n" if extra_info else ""
         self.notify(
             f"🟢 Polymarket BTC Bot Started\n"
             f"Mode: {mode}\n"
             f"Strategy: {strategy}\n"
             f"Stake: {stake_desc}\n"
+            f"{extra_block}"
             f"CSV: {csv_path}"
         )
 

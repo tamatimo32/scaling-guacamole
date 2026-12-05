@@ -68,6 +68,7 @@ class LiveBotEngine:
 
         self._portfolio_ref_usdc: Optional[float] = None
         self._last_portfolio_check_ts: float = 0.0
+        self._unredeemed_win_until_ts: float = 0.0
         self._rest_fallback_streak: dict[str, int] = {}
 
     # ------------------------------------------------------------------
@@ -75,15 +76,40 @@ class LiveBotEngine:
     # ------------------------------------------------------------------
 
     def _load_state(self) -> RuntimeState:
+        want_mode = "DRY_RUN" if Config.DRY_RUN else "LIVE"
         p = Path(Config.STATE_FILE)
-        if not p.exists():
-            st = RuntimeState(day_utc=today_utc_str())
+        raw: Optional[dict[str, Any]] = None
+
+        if p.exists():
+            try:
+                cand = json.loads(p.read_text(encoding="utf-8"))
+                file_mode = str(cand.get("mode") or "").strip().upper()
+                # Strictly refuse cross-mode state loading so DRY_RUN and LIVE never intermingle
+                if not file_mode or file_mode == want_mode:
+                    raw = cand
+                else:
+                    log(f"Ignoring {file_mode} state in {p}; initializing clean {want_mode} state.")
+            except Exception:
+                raw = None
+        elif Config.DRY_RUN:
+            # One-time seamless carry-over of legacy dry-run state (`data/live_state.json`) into `dry_run_state.json`
+            legacy_p = Path(getattr(Config, "LEGACY_STATE_FILE", ""))
+            if legacy_p.exists() and legacy_p.resolve() != p.resolve():
+                try:
+                    cand = json.loads(legacy_p.read_text(encoding="utf-8"))
+                    if str(cand.get("mode") or "DRY_RUN").strip().upper() == "DRY_RUN":
+                        raw = cand
+                except Exception:
+                    raw = None
+
+        if raw is None:
+            st = RuntimeState(day_utc=today_utc_str(), mode=want_mode)
             self._save_state_unlocked(st)
             return st
         try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
             st = RuntimeState(
                 day_utc=raw.get("day_utc", today_utc_str()),
+                mode=want_mode,
                 realized_pnl_today=float(raw.get("realized_pnl_today", 0.0)),
                 realized_pnl_total=float(raw.get("realized_pnl_total", 0.0)),
                 consecutive_losses=int(raw.get("consecutive_losses", 0)),
@@ -104,7 +130,7 @@ class LiveBotEngine:
             self._save_state_unlocked(st)
             return st
         except Exception:
-            return RuntimeState(day_utc=today_utc_str())
+            return RuntimeState(day_utc=today_utc_str(), mode=want_mode)
 
     def _save_state_unlocked(self, st: RuntimeState) -> None:
         p = Path(Config.STATE_FILE)
@@ -172,27 +198,52 @@ class LiveBotEngine:
     def estimate_portfolio_usdc(self) -> Optional[float]:
         if Config.DRY_RUN or not self.trader.authenticated:
             return None
-        cash = self.trader.get_balance_usdc()
+        cash = self.trader.get_balance_usdc(force_refresh=True)
         if cash is None:
             return None
         addr = self.trader.data_api_user_address
-        mtm = self.data_api.fetch_portfolio_value_usdc(addr) if addr else 0.0
-        return round(cash + (mtm or 0.0), 2)
+        mtm = self.data_api.fetch_portfolio_value_usdc(addr) if addr else None
+        if mtm is None:
+            return None
+        pos = self.get_position()
+        pos_floor = pos.filled_usdc if pos is not None else 0.0
+        return round(cash + max(float(mtm), pos_floor), 2)
 
     def check_risk_limits(self) -> bool:
         with self._state_lock:
             if self.state.halted:
                 return False
+            consec_losses = self.state.consecutive_losses
+            pnl_today = self.state.realized_pnl_today
+
+        enforce_realized = (not Config.DRY_RUN) or bool(getattr(Config, "ENFORCE_RISK_LIMITS_DRY_RUN", False))
+        if enforce_realized:
+            max_consec = int(getattr(Config, "MAX_CONSECUTIVE_LOSSES", 0) or 0)
+            if max_consec > 0 and consec_losses >= max_consec:
+                self.halt(f"reached max consecutive losses ({consec_losses} >= {max_consec})")
+                return False
+            max_daily_loss = float(getattr(Config, "MAX_DAILY_LOSS_USDC", 0.0) or 0.0)
+            if max_daily_loss > 0.0 and pnl_today <= -abs(max_daily_loss) + 1e-9:
+                self.halt(f"daily realized loss {pnl_today:+.2f} USDC reached limit (-{abs(max_daily_loss):.2f} USDC)")
+                return False
+
         if (
             not Config.DRY_RUN
             and Config.HALT_ON_PORTFOLIO_MIN_FRACTION
             and self._portfolio_ref_usdc is not None
             and self._portfolio_ref_usdc > 0
+            and self.get_position() is None
+            and self.get_pending_order() is None
+            and time.time() >= self._unredeemed_win_until_ts
             and (time.time() - self._last_portfolio_check_ts) >= Config.PORTFOLIO_HALT_CHECK_MIN_INTERVAL_SEC
         ):
             self._last_portfolio_check_ts = time.time()
             cur = self.estimate_portfolio_usdc()
-            floor = self._portfolio_ref_usdc * Config.PORTFOLIO_MIN_FRACTION_OF_REF
+            loss_allowance = max(float(getattr(Config, "MAX_DAILY_LOSS_USDC", 10.0)), 2.0 * float(Config.STAKE_USDC))
+            floor = min(
+                self._portfolio_ref_usdc * Config.PORTFOLIO_MIN_FRACTION_OF_REF,
+                max(0.0, self._portfolio_ref_usdc - loss_allowance),
+            )
             if cur is not None and cur <= floor:
                 self.halt(f"portfolio {cur:.2f} USDC <= floor {floor:.2f} USDC")
                 return False
@@ -208,8 +259,8 @@ class LiveBotEngine:
         r.raise_for_status()
 
         if not Config.DRY_RUN:
-            bal = self.trader.get_balance_usdc()
-            log(f"Wallet collateral balance: {bal if bal is not None else 'unknown'} USDC")
+            bal = self.trader.get_balance_usdc(force_refresh=True)
+            log(f"Wallet collateral balance: {bal if bal is not None else 'unknown'} USDC | Auto-redeem: {self.redeem_mgr.status_summary()}")
             if bal is not None and bal < Config.MIN_BALANCE_USDC:
                 raise RuntimeError(f"Balance {bal:.2f} USDC < MIN_BALANCE_USDC ({Config.MIN_BALANCE_USDC:.2f})")
             if Config.STARTUP_CANCEL_ALL:
@@ -217,9 +268,10 @@ class LiveBotEngine:
                 if open_orders:
                     self.trader.cancel_all()
                     log(f"Cancelled {len(open_orders)} stale open order(s) on startup.")
-            self._portfolio_ref_usdc = self.estimate_portfolio_usdc()
-            if self._portfolio_ref_usdc is not None:
-                log(f"Session portfolio reference: {self._portfolio_ref_usdc:.2f} USDC")
+            if Config.HALT_ON_PORTFOLIO_MIN_FRACTION:
+                self._portfolio_ref_usdc = self.estimate_portfolio_usdc()
+                if self._portfolio_ref_usdc is not None:
+                    log(f"Session portfolio reference: {self._portfolio_ref_usdc:.2f} USDC")
 
         # Clear expired stale positions on startup
         pos = self.get_position()
@@ -386,17 +438,33 @@ class LiveBotEngine:
             )
             return True
 
-        # LIVE execution with transient retry + optional FOK -> FAK
+        # LIVE execution with instant FOK fill extraction + UserChannelReconciler + 0.5s REST fallback
+        def _scale_amt(v: Any) -> float:
+            val = sf(v, 0.0) or 0.0
+            return (val / 1_000_000.0) if val > 10_000.0 else val
+
         resp: Optional[dict[str, Any]] = None
+        fok_unfilled_tokens = ("FOK", "FULLY FILLED", "KILLED", "COULD NOT", "COULDN'T", "UNMATCHED", "NO MATCH")
         for attempt in range(max(1, Config.ENTRY_API_MAX_RETRIES)):
             try:
                 resp = self.trader.buy_market(d.token_id, d.stake_usdc, d.worst_buy, OrderType.FOK)
                 break
             except Exception as e:
                 err_s = str(e).upper()
-                if Config.ENTRY_FOK_THEN_FAK and "FOK" in err_s and "NOT" in err_s:
-                    resp = {"success": False, "errorMsg": str(e)}
-                    break
+                if any(tok in err_s for tok in fok_unfilled_tokens):
+                    if Config.ENTRY_FOK_THEN_FAK:
+                        resp = {"success": False, "errorMsg": str(e)}
+                        break
+                    rb = self.trader.get_live_book_rest(d.token_id)
+                    self.market_ws.sync_from_rest_book(rb)
+                    live_ask_s = f"{rb.best_ask:.3f}" if (rb and rb.best_ask is not None) else "None"
+                    log(
+                        f"[LIVE] ENTRY_FAIL {slug} | side={d.side.upper()} ask={d.ask:.3f} "
+                        f"worst={d.worst_buy:.3f} (live_ask={live_ask_s}): {e}"
+                    )
+                    self._write_decision_csv("ENTRY_FAIL", market, d, status="fok_unfilled", note=f"{e} (live_ask={live_ask_s})")
+                    self.set_cooldown(min(0.5, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
+                    return False
                 if attempt + 1 < Config.ENTRY_API_MAX_RETRIES:
                     time.sleep(min(Config.ENTRY_API_RETRY_BASE_SEC * (2 ** attempt), Config.ENTRY_API_RETRY_MAX_SEC))
                     continue
@@ -415,71 +483,123 @@ class LiveBotEngine:
                 return False
 
         if not resp or not resp.get("success") or not resp.get("orderID"):
+            rb = self.trader.get_live_book_rest(d.token_id)
+            self.market_ws.sync_from_rest_book(rb)
             log(f"[LIVE] ENTRY_FAIL {slug} | side={d.side.upper()} rejected: {resp}")
             self._write_decision_csv("ENTRY_FAIL", market, d, status="rejected", note=json.dumps(resp or {}))
-            self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
+            self.set_cooldown(min(0.5, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
             return False
 
         oid = str(resp["orderID"])
-        po = PendingOrder(
-            order_id=oid,
-            market_slug=slug,
-            market_id=market["market_id"],
-            condition_id=cond_id,
-            token_id=d.token_id,
-            side=d.side,
-            action="ENTRY",
-            created_at_iso=dt_to_iso(utc_now()),
-            requested_amount=d.stake_usdc,
-            worst_price=d.worst_buy,
-            market_end_iso=dt_to_iso(market["end_time"]),
-            stop_price=d.stop_price,
-            target_price=d.btc_ref,
-            entry_strategy=d.strategy_name,
-        )
-        self.set_pending_order(po)
-        self.reconciler.ensure_market_subscription(cond_id)
+        resp_status = str(resp.get("status") or "").strip().lower()
+        taking_sh = _scale_amt(resp.get("takingAmount") or resp.get("taking_amount") or resp.get("size_matched") or resp.get("matched_size"))
+        making_usdc = _scale_amt(resp.get("makingAmount") or resp.get("making_amount") or resp.get("usdc_amount"))
 
-        deadline = time.time() + Config.ORDER_RECONCILE_TIMEOUT_SEC
-        while time.time() < deadline:
+        # Fast-path #1: `post_order()` already returned a synchronous FOK match with valid fill amounts
+        if resp_status in {"matched", "confirmed", "filled", "completed"} and taking_sh > 0:
+            if making_usdc > 0 and 0.01 <= (making_usdc / taking_sh) <= 0.999:
+                avg_px = making_usdc / taking_sh
+                usdc_spent = making_usdc
+            else:
+                avg_px = sf(resp.get("avg_price") or resp.get("price"), d.ask) or d.ask
+                usdc_spent = taking_sh * avg_px
+            sh = taking_sh
+            fill_status = resp_status
+        else:
+            # Fast-path #2: Keep UserChannelReconciler active AND poll REST `get_order` starting at 0.5s
+            # so an unmatched/cancelled order never wastes 20s of the entry window.
+            po = PendingOrder(
+                order_id=oid,
+                market_slug=slug,
+                market_id=market["market_id"],
+                condition_id=cond_id,
+                token_id=d.token_id,
+                side=d.side,
+                action="ENTRY",
+                created_at_iso=dt_to_iso(utc_now()),
+                requested_amount=d.stake_usdc,
+                worst_price=d.worst_buy,
+                market_end_iso=dt_to_iso(market["end_time"]),
+                stop_price=d.stop_price,
+                target_price=d.btc_ref,
+                entry_strategy=d.strategy_name,
+            )
+            self.set_pending_order(po)
+            self.reconciler.ensure_market_subscription(cond_id)
+
+            start_wait = time.time()
+            deadline = start_wait + Config.ORDER_RECONCILE_TIMEOUT_SEC
+            next_rest_poll = start_wait + 0.50
+            terminal_fail_states = {"canceled", "cancelled", "unmatched", "failed", "rejected", "expired", "killed"}
+
+            while time.time() < deadline:
+                cur_po = self.get_pending_order()
+                if cur_po and cur_po.final:
+                    break
+                now_w = time.time()
+                if now_w >= next_rest_poll:
+                    next_rest_poll = now_w + 1.0
+                    order_info = self.trader.get_order(oid)
+                    if isinstance(order_info, dict) and cur_po is not None:
+                        matched = _scale_amt(order_info.get("size_matched") or order_info.get("matched_size"))
+                        ost = str(order_info.get("status") or order_info.get("state") or "").strip().lower()
+                        if matched > 0:
+                            cur_po.matched_shares = matched
+                            cur_po.avg_price = sf(order_info.get("avg_price") or order_info.get("price"), d.ask)
+                            cur_po.matched_usdc = matched * (cur_po.avg_price or d.ask)
+                            cur_po.status = ost or "matched"
+                            cur_po.final = True
+                            cur_po.success = True
+                            self.set_pending_order(cur_po)
+                            break
+                        if ost in terminal_fail_states:
+                            cur_po.status = ost
+                            cur_po.final = True
+                            cur_po.success = False
+                            self.set_pending_order(cur_po)
+                            break
+                time.sleep(0.25)
+
             cur_po = self.get_pending_order()
-            if cur_po and cur_po.final:
-                break
-            time.sleep(0.25)
+            if cur_po and not cur_po.final:
+                order_info = self.trader.get_order(oid)
+                if isinstance(order_info, dict):
+                    matched = _scale_amt(order_info.get("size_matched") or order_info.get("matched_size"))
+                    if matched > 0:
+                        cur_po.matched_shares = matched
+                        cur_po.avg_price = sf(order_info.get("avg_price") or order_info.get("price"), d.ask)
+                        cur_po.matched_usdc = matched * (cur_po.avg_price or d.ask)
+                        cur_po.final = True
+                        cur_po.success = True
+                if not cur_po.final:
+                    self.trader.cancel_order(oid)
+                    self.set_pending_order(None)
+                    self._write_decision_csv("ENTRY_FAIL", market, d, order_id=oid, status="reconcile_timeout", note="cancelled")
+                    return False
 
-        cur_po = self.get_pending_order()
-        if cur_po and not cur_po.final:
-            # Poll REST order state before giving up
-            order_info = self.trader.get_order(oid)
-            if isinstance(order_info, dict):
-                matched = sf(order_info.get("size_matched") or order_info.get("matched_size"), 0.0) or 0.0
-                if matched > 0:
-                    cur_po.matched_shares = matched
-                    cur_po.avg_price = sf(order_info.get("avg_price") or order_info.get("price"), d.ask)
-                    cur_po.matched_usdc = matched * (cur_po.avg_price or d.ask)
-                    cur_po.final = True
-                    cur_po.success = True
-            if not cur_po.final:
-                self.trader.cancel_order(oid)
+            if not cur_po or not cur_po.success:
                 self.set_pending_order(None)
-                self._write_decision_csv("ENTRY_FAIL", market, d, order_id=oid, status="reconcile_timeout", note="cancelled")
+                rb = self.trader.get_live_book_rest(d.token_id)
+                self.market_ws.sync_from_rest_book(rb)
+                self._write_decision_csv(
+                    "ENTRY_FAIL", market, d, order_id=oid, status=cur_po.status if cur_po else "unmatched", note="live_unmatched"
+                )
+                self.set_cooldown(min(0.5, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
                 return False
 
-        if not cur_po or not cur_po.success:
+            avg_px = cur_po.avg_price or d.ask
+            sh = cur_po.matched_shares if cur_po.matched_shares > 0 else (d.stake_usdc / avg_px)
+            usdc_spent = cur_po.matched_usdc if cur_po.matched_usdc > 0 else (sh * avg_px)
+            fill_status = cur_po.status
             self.set_pending_order(None)
-            self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
-            return False
 
-        avg_px = cur_po.avg_price or d.ask
-        sh = cur_po.matched_shares if cur_po.matched_shares > 0 else (d.stake_usdc / avg_px)
-        usdc_spent = cur_po.matched_usdc if cur_po.matched_usdc > 0 else (sh * avg_px)
-        pos = self._build_position_from_fill(market, d, oid, cur_po.status, sh, usdc_spent, avg_px)
+        self.trader.adjust_cached_balance(-usdc_spent)
+        pos = self._build_position_from_fill(market, d, oid, fill_status, sh, usdc_spent, avg_px)
         self.set_position(pos)
-        self.set_pending_order(None)
         self.add_traded_slug(slug)
         self._write_decision_csv(
             "ENTRY", market, d, order_id=oid, matched_shares=sh, usdc_amount=usdc_spent,
-            status=cur_po.status, note="live_fill"
+            status=fill_status, note="live_fill"
         )
         log(f"[LIVE] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} @ {avg_px:.3f} shares={sh:.4f}")
         self.telegram.notify_entry(
@@ -628,6 +748,7 @@ class LiveBotEngine:
             return False
 
         oid = str(resp.get("orderID", ""))
+        self.trader.invalidate_balance_cache()
         exit_fee = polymarket_taker_fee_usdc(shares, exit_bid, Config.TAKER_FEE_COEFF_BTC_SHORT)
         proceeds = shares * exit_bid
         net_pnl = proceeds - pos.filled_usdc
@@ -700,6 +821,13 @@ class LiveBotEngine:
         won = (pos.side == winning) if winning in {"yes", "no"} else bool(redeem_ok)
         payout_px = 1.0 if won else 0.0
         payout_usdc = pos.filled_shares * payout_px
+
+        if not Config.DRY_RUN:
+            self.trader.invalidate_balance_cache()
+            if won and not redeem_ok:
+                self._unredeemed_win_until_ts = time.time() + 300.0
+            elif redeem_ok:
+                self._unredeemed_win_until_ts = 0.0
 
         if api_pnl is not None:
             net_pnl = api_pnl
@@ -881,15 +1009,26 @@ class LiveBotEngine:
             if (self.strategy.name in {"quant", "bb_adx"} and Config.QUANT_USE_KELLY_SIZING)
             else f"${Config.STAKE_USDC:.2f} fixed"
         )
+        startup_extra: Optional[str] = None
+        if not Config.DRY_RUN:
+            bal_now = self.trader.get_balance_usdc()
+            bal_str = f"${bal_now:.2f}" if bal_now is not None else "unknown"
+            startup_extra = (
+                f"Wallet: {bal_str} USDC | Auto-Redeem: {self.redeem_mgr.status_summary()}\n"
+                f"Limits: max_consec_losses={Config.MAX_CONSECUTIVE_LOSSES} | "
+                f"max_daily_loss=${Config.MAX_DAILY_LOSS_USDC:.2f}"
+            )
         log(
             f"Bot started | mode={self._mode_label()} | strategy={self.strategy.name} | "
-            f"stake={stake_desc} | telegram={'on' if self.telegram.enabled else 'off'} | csv={Config.LIVE_TRADES_CSV}"
+            f"stake={stake_desc} | telegram={'on' if self.telegram.enabled else 'off'} | "
+            f"state={Config.STATE_FILE} | csv={Config.LIVE_TRADES_CSV} | log={Config.CONSOLE_LOG_FILE}"
         )
         self.telegram.notify_startup(
             mode=self._mode_label(),
             strategy=self.strategy.name,
             stake_desc=stake_desc,
             csv_path=Config.LIVE_TRADES_CSV,
+            extra_info=startup_extra,
         )
         try:
             while not self.shutdown_requested:
@@ -978,6 +1117,9 @@ class LiveBotEngine:
                 closest_secs = (closest["end_time"] - now_dt).total_seconds()
 
                 if not candidates:
+                    if not Config.DRY_RUN and 96.0 <= closest_secs <= 125.0 and self.trader.balance_cache_age_sec > 12.0:
+                        # Pre-warm balance cache right before the 50..95s entry window so hot-window checks take 0ms
+                        self.trader.get_balance_usdc(force_refresh=True)
                     if Config.VERBOSE and (time.time() - last_status_log) >= Config.MARKETS_LOG_INTERVAL_SEC:
                         btc_s = self.btc_client.get_market_btc_snapshot(closest, prefer_open_twap=use_quant_twap)
                         log(

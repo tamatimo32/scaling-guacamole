@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from typing import Any, Optional, cast
 import requests
@@ -58,6 +59,9 @@ class Trader:
         self.funder = funder
         self.creds: dict[str, Any] = {}
         self.last_rest_book: dict[str, LiveBook] = {}
+        self._balance_lock = threading.Lock()
+        self._cached_balance_usdc: Optional[float] = None
+        self._cached_balance_ts: float = 0.0
 
         if private_key and funder:
             self.client = ClobClient(
@@ -195,15 +199,45 @@ class Trader:
         except Exception:
             return None
 
-    def get_balance_usdc(self) -> Optional[float]:
+    @property
+    def balance_cache_age_sec(self) -> float:
+        with self._balance_lock:
+            if self._cached_balance_usdc is None or self._cached_balance_ts <= 0.0:
+                return float("inf")
+            return max(0.0, time.time() - self._cached_balance_ts)
+
+    def adjust_cached_balance(self, delta_usdc: float) -> None:
+        with self._balance_lock:
+            if self._cached_balance_usdc is not None:
+                self._cached_balance_usdc = round(max(0.0, self._cached_balance_usdc + float(delta_usdc)), 2)
+                self._cached_balance_ts = time.time()
+
+    def invalidate_balance_cache(self) -> None:
+        with self._balance_lock:
+            self._cached_balance_ts = 0.0
+
+    def _store_cached_balance(self, bal: float) -> float:
+        val = round(float(bal), 2)
+        with self._balance_lock:
+            self._cached_balance_usdc = val
+            self._cached_balance_ts = time.time()
+        return val
+
+    def get_balance_usdc(self, *, force_refresh: bool = False) -> Optional[float]:
         if not self.authenticated:
             return None
+        ttl = max(0.0, float(getattr(Config, "BALANCE_CACHE_TTL_SEC", 30.0)))
+        if not force_refresh and ttl > 0.0:
+            with self._balance_lock:
+                if self._cached_balance_usdc is not None and (time.time() - self._cached_balance_ts) <= ttl:
+                    return self._cached_balance_usdc
+
         if BalanceAllowanceParams is not None and AssetType is not None:
             try:
                 res = self.client.get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
                 if isinstance(res, dict):
                     raw = res.get("balance", res.get("usdc", 0)) or 0
-                    return round(int(float(raw)) / 1_000_000.0, 2)
+                    return self._store_cached_balance(int(float(raw)) / 1_000_000.0)
             except Exception:
                 pass
         if not self.funder:
@@ -220,10 +254,11 @@ class Trader:
             r.raise_for_status()
             hex_res = r.json().get("result")
             if hex_res and hex_res != "0x":
-                return round(int(hex_res, 16) / 1_000_000.0, 2)
+                return self._store_cached_balance(int(hex_res, 16) / 1_000_000.0)
         except Exception:
             pass
-        return None
+        with self._balance_lock:
+            return self._cached_balance_usdc
 
     def get_conditional_token_balance_allowance(self, token_id: str) -> tuple[Optional[float], Optional[float]]:
         if not self.authenticated or BalanceAllowanceParams is None or AssetType is None:
@@ -291,6 +326,36 @@ class RedeemManager:
         self._init_attempted = False
         self._last_sweep_ts = 0.0
 
+    @staticmethod
+    def _resolve_builder_creds() -> tuple[str, str, str]:
+        def _first_env(*names: str) -> str:
+            for n in names:
+                v = os.getenv(n, "").strip()
+                if v:
+                    return v
+            return ""
+
+        key = _first_env(Config.ENV_BUILDER_KEY, "POLY_BUILDER_API_KEY", "POLY_BUILDER_KEY", "BUILDER_API_KEY")
+        secret = _first_env(Config.ENV_BUILDER_SECRET, "POLY_BUILDER_SECRET", "POLY_BUILDER_API_SECRET", "BUILDER_API_SECRET")
+        passphrase = _first_env(
+            Config.ENV_BUILDER_PASSPHRASE,
+            "POLY_BUILDER_PASSPHRASE",
+            "POLY_BUILDER_API_PASSPHRASE",
+            "BUILDER_API_PASSPHRASE",
+        )
+        return key, secret, passphrase
+
+    def status_summary(self) -> str:
+        if Config.DRY_RUN:
+            return "DRY_RUN (simulated)"
+        if not Config.REDEEM_ENABLED:
+            return "DISABLED (REDEEM_ENABLED=false)"
+        key, secret, passphrase = self._resolve_builder_creds()
+        if not (key and secret and passphrase):
+            return "DISABLED (no Builder Relayer keys in .env — claim wins in Polymarket UI)"
+        svc = self._get_service()
+        return "READY (Builder Relayer active)" if svc is not None else "UNAVAILABLE (poly_web3/builder SDK not initialized)"
+
     def _get_service(self) -> Any:
         if Config.DRY_RUN or not Config.REDEEM_ENABLED or not self.trader.authenticated:
             return None
@@ -298,9 +363,7 @@ class RedeemManager:
             return self._service
         self._init_attempted = True
 
-        key = os.getenv(Config.ENV_BUILDER_KEY, "").strip()
-        secret = os.getenv(Config.ENV_BUILDER_SECRET, "").strip()
-        passphrase = os.getenv(Config.ENV_BUILDER_PASSPHRASE, "").strip()
+        key, secret, passphrase = self._resolve_builder_creds()
         pk = os.getenv(Config.ENV_PRIVATE_KEY, "").strip()
         if not (key and secret and passphrase and pk):
             return None
@@ -338,6 +401,7 @@ class RedeemManager:
             else:
                 ok = bool(res)
             if ok:
+                self.trader.invalidate_balance_cache()
                 log(f"Redeemed settled position: {slug} ({condition_id[:16]}...)")
                 audit("redeem_success", market_slug=slug, condition_id=condition_id)
             return ok

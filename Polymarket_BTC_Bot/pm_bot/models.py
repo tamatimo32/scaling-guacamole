@@ -178,6 +178,7 @@ class PendingOrder:
 @dataclass
 class RuntimeState:
     day_utc: str
+    mode: str = "DRY_RUN"
     realized_pnl_today: float = 0.0
     realized_pnl_total: float = 0.0
     consecutive_losses: int = 0
