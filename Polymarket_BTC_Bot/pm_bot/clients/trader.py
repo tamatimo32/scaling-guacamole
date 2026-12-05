@@ -133,12 +133,14 @@ class Trader:
                     return True, sh, spent, avg_px, f"simulated_l2_fill(vwap={avg_px:.4f})"
                 if allow_fak and sh > 0.0:
                     return True, sh, spent, avg_px, f"simulated_l2_fak_partial(vwap={avg_px:.4f})"
+                cur_ba, _ = best_ask_and_size(asks)
+                ba_str = f"{cur_ba:.3f}" if cur_ba is not None else "None"
                 return (
                     False,
                     0.0,
                     0.0,
                     fallback_ask,
-                    f"insufficient L2 ask depth <={worst_price:.3f} ({avail_usdc:.2f}/{stake_usdc:.2f} USDC)",
+                    f"insufficient L2 ask depth <={worst_price:.3f} ({avail_usdc:.2f}/{stake_usdc:.2f} USDC; live_ask={ba_str})",
                 )
         except Exception:
             pass

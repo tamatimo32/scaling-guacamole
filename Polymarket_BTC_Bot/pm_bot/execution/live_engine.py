@@ -231,20 +231,19 @@ class LiveBotEngine:
     def fetch_market_books(self, market: dict[str, Any]) -> tuple[Optional[LiveBook], Optional[LiveBook], bool]:
         ytid = str(market["tokens"]["yes"]["token_id"])
         ntid = str(market["tokens"]["no"]["token_id"])
-        self.market_ws.ensure_assets_subscribed([ytid, ntid])
+        newly_subbed = self.market_ws.ensure_assets_subscribed([ytid, ntid])
 
-        yb, nb = None, None
-        for _ in range(Config.BOOK_WAIT_RETRIES):
-            yb = self.market_ws.get_live_book(ytid)
-            nb = self.market_ws.get_live_book(ntid)
-            if (
-                yb is not None
-                and yb.midpoint is not None
-                and nb is not None
-                and nb.midpoint is not None
-            ):
-                break
-            time.sleep(Config.BOOK_WAIT_SLEEP_SEC)
+        yb = self.market_ws.get_live_book(ytid)
+        nb = self.market_ws.get_live_book(ntid)
+        # Only wait briefly when tokens were JUST subscribed on this exact call;
+        # never block 1.6s per loop on already-subscribed tokens or legitimate one-sided ($0.99/$0.01) WS books.
+        if newly_subbed and (yb is None or nb is None):
+            for _ in range(min(2, Config.BOOK_WAIT_RETRIES)):
+                time.sleep(Config.BOOK_WAIT_SLEEP_SEC)
+                yb = self.market_ws.get_live_book(ytid)
+                nb = self.market_ws.get_live_book(ntid)
+                if yb is not None and nb is not None:
+                    break
 
         now_ts = time.time()
         used_rest_fallback = False
@@ -253,25 +252,43 @@ class LiveBotEngine:
             or (now_ts - yb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC
             or (yb.midpoint is None and yb.source_event != "book")
         )
-        if need_yes_rest:
-            rb = self.trader.get_live_book_rest(ytid)
-            if rb is not None:
-                if yb is not None:
-                    rb.ofi_accum = yb.ofi_accum
-                yb = rb
-                used_rest_fallback = True
         need_no_rest = (
             nb is None
             or (now_ts - nb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC
             or (nb.midpoint is None and nb.source_event != "book")
         )
-        if need_no_rest:
-            rb = self.trader.get_live_book_rest(ntid)
-            if rb is not None:
-                if nb is not None:
-                    rb.ofi_accum = nb.ofi_accum
-                nb = rb
+        if need_yes_rest and need_no_rest:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fy = pool.submit(self.trader.get_live_book_rest, ytid)
+                fn = pool.submit(self.trader.get_live_book_rest, ntid)
+                rby, rbn = fy.result(), fn.result()
+            if rby is not None:
+                if yb is not None:
+                    rby.ofi_accum = yb.ofi_accum
+                yb = rby
                 used_rest_fallback = True
+            if rbn is not None:
+                if nb is not None:
+                    rbn.ofi_accum = nb.ofi_accum
+                nb = rbn
+                used_rest_fallback = True
+        else:
+            if need_yes_rest:
+                rb = self.trader.get_live_book_rest(ytid)
+                if rb is not None:
+                    if yb is not None:
+                        rb.ofi_accum = yb.ofi_accum
+                    yb = rb
+                    used_rest_fallback = True
+            if need_no_rest:
+                rb = self.trader.get_live_book_rest(ntid)
+                if rb is not None:
+                    if nb is not None:
+                        rb.ofi_accum = nb.ofi_accum
+                    nb = rb
+                    used_rest_fallback = True
 
         if Config.DRY_RUN and Config.ALLOW_SYNTHETIC_ENTRY_DRY_RUN:
             if yb is None:
@@ -955,6 +972,9 @@ class LiveBotEngine:
 
                 slug = target_mkt["slug"]
                 self._rest_fallback_streak[slug] = (self._rest_fallback_streak.get(slug, 0) + 1) if used_rest else 0
+                if self._rest_fallback_streak[slug] == 3:
+                    # Self-heal if Polymarket dropped a dynamic rollover subscription
+                    self.market_ws.force_reconnect(reason=f"rest_fallback_streak:{slug}")
                 if (
                     not Config.DRY_RUN
                     and Config.ENTRY_MAX_REST_FALLBACK_STREAK > 0

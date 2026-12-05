@@ -208,7 +208,11 @@ class BbAdxStrategy(BaseStrategy):
                 stake = max(1.0, float(Config.STAKE_USDC))
 
             tick = book.tick_size or 0.01
-            worst_buy = round_tick(ceil_to_tick(min(0.98, ask + Config.BUY_WORST_SLIPPAGE), tick), tick)
+            max_slip = max(Config.BUY_WORST_SLIPPAGE, float(getattr(Config, "BB_ADX_MAX_SLIPPAGE", 0.06)))
+            fee_at_cap = polymarket_taker_fee_usdc(1.0, min(0.98, ask + max_slip), Config.TAKER_FEE_COEFF_BTC_SHORT)
+            edge_cap_px = p_side - min_edge - fee_at_cap
+            raw_worst = max(ask + Config.BUY_WORST_SLIPPAGE, min(ask + max_slip, edge_cap_px))
+            worst_buy = round_tick(ceil_to_tick(min(0.98, px_hi + 0.03, raw_worst), tick), tick)
             est_shares = stake / ask
             est_fee = est_shares * fee_per_share
 
