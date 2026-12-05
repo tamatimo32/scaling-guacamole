@@ -107,9 +107,13 @@ class Config:
     TAKER_FEE_COEFF_BTC_SHORT: float = _env_float("TAKER_FEE_COEFF_BTC_SHORT", 0.05)
 
     # Portfolio & risk limits
-    HALT_ON_PORTFOLIO_MIN_FRACTION: bool = _env_bool("HALT_ON_PORTFOLIO_MIN_FRACTION", True)
+    HALT_ON_PORTFOLIO_MIN_FRACTION: bool = _env_bool("HALT_ON_PORTFOLIO_MIN_FRACTION", False)
     PORTFOLIO_MIN_FRACTION_OF_REF: float = _env_float("PORTFOLIO_MIN_FRACTION_OF_REF", 0.79)
     PORTFOLIO_HALT_CHECK_MIN_INTERVAL_SEC: float = _env_float("PORTFOLIO_HALT_CHECK_MIN_INTERVAL_SEC", 20.0)
+    MAX_CONSECUTIVE_LOSSES: int = _env_int("MAX_CONSECUTIVE_LOSSES", 2)
+    MAX_DAILY_LOSS_USDC: float = _env_float("MAX_DAILY_LOSS_USDC", 10.0)
+    ENFORCE_RISK_LIMITS_DRY_RUN: bool = _env_bool("ENFORCE_RISK_LIMITS_DRY_RUN", False)
+    BALANCE_CACHE_TTL_SEC: float = _env_float("BALANCE_CACHE_TTL_SEC", 50.0)
     RESET_DAILY_RISK_ON_START: bool = _env_bool("RESET_DAILY_RISK_ON_START", True)
     RESET_TOTAL_PNL_ON_START: bool = _env_bool("RESET_TOTAL_PNL_ON_START", False)
     MIN_BALANCE_USDC: float = _env_float("MIN_BALANCE_USDC", 5.0)
@@ -187,17 +191,49 @@ class Config:
     # Auto-redeem
     REDEEM_ENABLED: bool = _env_bool("REDEEM_ENABLED", True)
     REDEEM_SWEEP_ENABLED: bool = _env_bool("REDEEM_SWEEP_ENABLED", True)
-    REDEEM_SWEEP_MIN_INTERVAL_SEC: float = _env_float("REDEEM_SWEEP_MIN_INTERVAL_SEC", 300.0)
+    REDEEM_SWEEP_MIN_INTERVAL_SEC: float = _env_float("REDEEM_SWEEP_MIN_INTERVAL_SEC", 45.0)
 
-    # Mode & output files (all default cleanly inside Polymarket_BTC_Bot/data/)
+    # Mode & strictly separated output files (DRY_RUN vs LIVE never intermingle)
     DRY_RUN: bool = _env_bool("DRY_RUN", True)
     VERBOSE: bool = _env_bool("VERBOSE", True)
     ALLOW_SYNTHETIC_ENTRY_DRY_RUN: bool = _env_bool("ALLOW_SYNTHETIC_ENTRY_DRY_RUN", True)
 
-    STATE_FILE: str = _data_path("STATE_FILE", "live_state.json")
-    LIVE_TRADES_CSV: str = _data_path("LIVE_TRADES_CSV", "live_trades.csv")
-    AUDIT_JSONL: str = _data_path("AUDIT_JSONL", "live_audit.jsonl")
-    CONSOLE_LOG_FILE: str = _data_path("CONSOLE_LOG_FILE", "live_console.log")
+    LEGACY_STATE_FILE: str = str(DATA_DIR / "live_state.json")
+    STATE_FILE: str = (
+        _data_path("DRY_RUN_STATE_FILE", "dry_run_state.json")
+        if _env_bool("DRY_RUN", True)
+        else _data_path("REAL_LIVE_STATE_FILE", "real_live_state.json")
+    )
+    LIVE_TRADES_CSV: str = (
+        _data_path("DRY_RUN_TRADES_CSV", "dry_run_trades.csv")
+        if _env_bool("DRY_RUN", True)
+        else _data_path("REAL_LIVE_TRADES_CSV", "real_live_trades.csv")
+    )
+    AUDIT_JSONL: str = (
+        _data_path("DRY_RUN_AUDIT_JSONL", "dry_run_audit.jsonl")
+        if _env_bool("DRY_RUN", True)
+        else _data_path("REAL_LIVE_AUDIT_JSONL", "real_live_audit.jsonl")
+    )
+    CONSOLE_LOG_FILE: str = (
+        _data_path("DRY_RUN_CONSOLE_LOG_FILE", "dry_run_console.log")
+        if _env_bool("DRY_RUN", True)
+        else _data_path("REAL_LIVE_CONSOLE_LOG_FILE", "real_live_console.log")
+    )
+
+    @classmethod
+    def set_dry_run(cls, dry_run: bool) -> None:
+        """Switch mode and bind strictly isolated state, CSV, audit, and console log paths."""
+        cls.DRY_RUN = bool(dry_run)
+        if cls.DRY_RUN:
+            cls.STATE_FILE = _data_path("DRY_RUN_STATE_FILE", "dry_run_state.json")
+            cls.LIVE_TRADES_CSV = _data_path("DRY_RUN_TRADES_CSV", "dry_run_trades.csv")
+            cls.AUDIT_JSONL = _data_path("DRY_RUN_AUDIT_JSONL", "dry_run_audit.jsonl")
+            cls.CONSOLE_LOG_FILE = _data_path("DRY_RUN_CONSOLE_LOG_FILE", "dry_run_console.log")
+        else:
+            cls.STATE_FILE = _data_path("REAL_LIVE_STATE_FILE", "real_live_state.json")
+            cls.LIVE_TRADES_CSV = _data_path("REAL_LIVE_TRADES_CSV", "real_live_trades.csv")
+            cls.AUDIT_JSONL = _data_path("REAL_LIVE_AUDIT_JSONL", "real_live_audit.jsonl")
+            cls.CONSOLE_LOG_FILE = _data_path("REAL_LIVE_CONSOLE_LOG_FILE", "real_live_console.log")
 
     # Historical research CSV defaults
     HIST_MARKETS_CSV: str = _data_path("HIST_MARKETS_CSV", "pm_markets.csv")

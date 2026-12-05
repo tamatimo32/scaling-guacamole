@@ -425,6 +425,175 @@ def test_fetch_market_books_binary_desync_and_quiet_refresh():
     assert ws_degraded2 is False
 
 
+def test_mode_file_isolation_and_balance_cache(tmp_path, monkeypatch):
+    import json
+    import time
+    from pm_bot.clients.trader import RedeemManager, Trader
+    from pm_bot.config import Config
+    from pm_bot.execution.live_engine import LiveBotEngine
+
+    try:
+        # 1. Mode path separation: DRY_RUN vs LIVE never share state, CSV, audit, or console log
+        Config.set_dry_run(True)
+        assert Config.STATE_FILE.endswith("dry_run_state.json")
+        assert Config.LIVE_TRADES_CSV.endswith("dry_run_trades.csv")
+        assert Config.CONSOLE_LOG_FILE.endswith("dry_run_console.log")
+
+        Config.set_dry_run(False)
+        assert Config.STATE_FILE.endswith("real_live_state.json")
+        assert Config.LIVE_TRADES_CSV.endswith("real_live_trades.csv")
+        assert Config.CONSOLE_LOG_FILE.endswith("real_live_console.log")
+
+        # 2. Cross-mode state guard: LIVE mode never imports DRY_RUN state JSON
+        fake_state = tmp_path / "contaminated_state.json"
+        fake_state.write_text(
+            json.dumps({"day_utc": "2026-12-05", "mode": "DRY_RUN", "realized_pnl_today": 12.07, "realized_pnl_total": 50.0, "traded_slugs": ["s1"]}),
+            encoding="utf-8",
+        )
+        Config.STATE_FILE = str(fake_state)
+        eng = LiveBotEngine.__new__(LiveBotEngine)
+        st_live = eng._load_state()
+        assert st_live.mode == "LIVE"
+        assert st_live.realized_pnl_total == 0.0
+        assert st_live.traded_slugs == []
+
+        # 3. Trader in-memory USDC balance cache (0ms hit, adjust on spend, invalidate on redeem)
+        tr = Trader(require_auth=False)
+        tr.authenticated = True
+        rpc_calls = []
+
+        class StubClob:
+            def get_balance_allowance(self, params):
+                rpc_calls.append(1)
+                return {"balance": "31000000"}  # $31.00 USDC.e
+
+        tr.client = StubClob()
+        assert tr.get_balance_usdc(force_refresh=True) == 31.00
+        assert len(rpc_calls) == 1
+        assert tr.get_balance_usdc() == 31.00
+        assert len(rpc_calls) == 1  # Served from 0ms memory cache!
+
+        tr.adjust_cached_balance(-5.00)
+        assert tr.get_balance_usdc() == 26.00
+        assert len(rpc_calls) == 1
+
+        tr.invalidate_balance_cache()
+        assert tr.get_balance_usdc() == 31.00
+        assert len(rpc_calls) == 2
+
+        # 4. Builder key env alias resolution
+        monkeypatch.delenv("BUILDER_KEY", raising=False)
+        monkeypatch.setenv("POLY_BUILDER_API_KEY", "bk_test")
+        monkeypatch.setenv("POLY_BUILDER_SECRET", "bs_test")
+        monkeypatch.setenv("POLY_BUILDER_PASSPHRASE", "bp_test")
+        assert RedeemManager._resolve_builder_creds() == ("bk_test", "bs_test", "bp_test")
+    finally:
+        Config.set_dry_run(True)
+
+
+def test_live_fok_instant_fill_and_risk_breakers(tmp_path):
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+    from pm_bot.clients.clob_ws import MarketWsClient
+    from pm_bot.config import Config
+    from pm_bot.execution.live_engine import LiveBotEngine
+    from pm_bot.models import LiveBook, RuntimeState, TradeDecision
+
+    orig_state = Config.STATE_FILE
+    orig_csv = Config.LIVE_TRADES_CSV
+    orig_consec = Config.MAX_CONSECUTIVE_LOSSES
+    orig_daily = Config.MAX_DAILY_LOSS_USDC
+    try:
+        Config.set_dry_run(False)
+        Config.STATE_FILE = str(tmp_path / "real_live_state.json")
+        Config.LIVE_TRADES_CSV = str(tmp_path / "real_live_trades.csv")
+        Config.MAX_CONSECUTIVE_LOSSES = 2
+        Config.MAX_DAILY_LOSS_USDC = 10.0
+
+        eng = LiveBotEngine.__new__(LiveBotEngine)
+        eng._state_lock = threading.Lock()
+        eng.state = RuntimeState(day_utc="2026-12-05", mode="LIVE")
+        eng._portfolio_ref_usdc = 31.0
+        eng._last_portfolio_check_ts = 0.0
+        eng._unredeemed_win_until_ts = 0.0
+        eng.market_ws = MarketWsClient()
+
+        class DummyTelegram:
+            enabled = False
+            def notify_entry(self, **kw): pass
+            def notify_alert(self, **kw): pass
+
+        class DummyReconciler:
+            def ensure_market_subscription(self, cid): pass
+
+        class StubLiveTrader:
+            authenticated = True
+            def __init__(self):
+                self.bal = 31.0
+                self.mode = "instant_match"
+            def get_balance_usdc(self, *, force_refresh=False):
+                return self.bal
+            def adjust_cached_balance(self, delta):
+                self.bal = round(self.bal + delta, 2)
+            def buy_market(self, token_id, usdc_amount, worst_price, order_type):
+                if self.mode == "instant_match":
+                    return {"success": True, "orderID": "0xfill1", "status": "matched", "takingAmount": "7812500", "makingAmount": "5000000"}
+                return {"success": True, "orderID": "0xunm1", "status": "delayed"}
+            def get_order(self, oid):
+                return {"status": "canceled", "size_matched": "0"}
+            def get_live_book_rest(self, tid):
+                return LiveBook(token_id=tid, best_bid=0.79, best_ask=0.81, last_update_ts=time.time(), source_event="rest_fallback")
+
+        eng.telegram = DummyTelegram()
+        eng.reconciler = DummyReconciler()
+        eng.trader = StubLiveTrader()
+
+        mkt = {
+            "slug": "btc-updown-5m-1796510000",
+            "market_id": "m1",
+            "condition_id": "0xcond1",
+            "end_time": datetime.now(timezone.utc) + timedelta(seconds=70),
+        }
+        dec = TradeDecision(
+            side="yes", token_id="ty1", bid=0.63, ask=0.64, tick=0.01, worst_buy=0.68,
+            stake_usdc=5.0, est_shares=7.8125, stop_price=0.0, strategy_name="bb_adx",
+            secs_to_close=70.0, yes_mid=0.635, no_mid=0.365, yes_spread=0.01, no_spread=0.01,
+            model_prob=0.76, net_edge=0.11,
+        )
+
+        # A. Synchronous FOK match confirms in <0.1s (no 20s wait!) and updates $31 -> $26 balance cache
+        t0 = time.time()
+        assert eng.place_entry(mkt, dec) is True
+        assert (time.time() - t0) < 0.25
+        assert eng.trader.bal == 26.0
+        assert eng.get_position().filled_shares == 7.8125
+
+        # B. Unmatched delayed order polls REST at 0.5s, exits in <0.9s (not 20s!), and syncs fresh 0.81 REST book into WS
+        eng.set_position(None)
+        eng.trader.mode = "delayed_cancel"
+        mkt2 = dict(mkt, slug="btc-updown-5m-1796510300")
+        t1 = time.time()
+        assert eng.place_entry(mkt2, dec) is False
+        assert (time.time() - t1) < 1.2
+        assert eng.market_ws.get_live_book("ty1").best_ask == 0.81
+
+        # C. 2 consecutive $5 losses halt LIVE mode cleanly at -$10.00
+        assert eng.check_risk_limits() is True
+        eng.record_pnl(-5.0)
+        assert eng.check_risk_limits() is True
+        eng.record_pnl(-5.0)
+        assert eng.check_risk_limits() is False
+        assert eng.state.halted is True
+    finally:
+        Config.set_dry_run(True)
+        Config.STATE_FILE = orig_state
+        Config.LIVE_TRADES_CSV = orig_csv
+        Config.MAX_CONSECUTIVE_LOSSES = orig_consec
+        Config.MAX_DAILY_LOSS_USDC = orig_daily
+
+
+
 
 
 
