@@ -79,6 +79,7 @@ class Config:
     BB_ADX_MIN_PRICE: float = _env_float("BB_ADX_MIN_PRICE", 0.25)
     BB_ADX_MAX_PRICE: float = _env_float("BB_ADX_MAX_PRICE", 0.75)
     BB_ADX_MIN_NET_EDGE: float = _env_float("BB_ADX_MIN_NET_EDGE", 0.05)
+    BB_ADX_MAX_SLIPPAGE: float = _env_float("BB_ADX_MAX_SLIPPAGE", 0.06)
 
     # Exit controls
     TAKE_PROFIT_PCT_ENABLED: bool = _env_bool("TAKE_PROFIT_PCT_ENABLED", False)

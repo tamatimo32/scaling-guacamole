@@ -243,4 +243,91 @@ def test_stale_opening_ask_size_cleared_on_price_level_move_and_l2_sweep():
     assert abs(avail - (10 * 0.48 + 150 * 0.49)) < 1e-6
 
 
+def test_dynamic_ws_subscribe_unsubscribe_and_watchdog():
+    import json
+    import time
+    import pytest
+    from pm_bot.clients.clob_ws import MarketWsClient
+    from pm_bot.config import Config
+
+    sent_payloads = []
+
+    class DummySock:
+        def __init__(self):
+            self.closed = False
+
+        def send(self, data: str):
+            sent_payloads.append(json.loads(data))
+
+        def close(self):
+            self.closed = True
+
+    ws = MarketWsClient()
+    sock = DummySock()
+    ws.ws = sock
+    ws.subscribed_token_ids = {"tok_init_1", "tok_init_2"}
+
+    # 1. Dynamic rollover subscription must use `"operation": "subscribe"` (NOT `"type": "market"`)
+    assert ws.ensure_assets_subscribed(["tok_init_1", "tok_new_3"]) is True
+    assert sent_payloads[-1] == {
+        "assets_ids": ["tok_new_3"],
+        "operation": "subscribe",
+        "custom_feature_enabled": True,
+    }
+    # Repeat call on already-subscribed tokens returns False and sends nothing
+    assert ws.ensure_assets_subscribed(["tok_new_3"]) is False
+    assert len(sent_payloads) == 1
+
+    # 2. Pruning stale tokens sends `"operation": "unsubscribe"`
+    ws.prune_stale_tokens({"tok_new_3"}, max_cached_tokens=1)
+    assert sent_payloads[-1] == {
+        "assets_ids": ["tok_init_1", "tok_init_2"],
+        "operation": "unsubscribe",
+    }
+    assert ws.subscribed_token_ids == {"tok_new_3"}
+
+    # 3. Stale-book watchdog triggers even when PONG keeps `last_msg_ts` fresh
+    ws.last_msg_ts = time.time()
+    ws.last_book_ts = time.time() - (Config.MARKET_WS_STALE_BOOK_SEC + 5.0)
+    ws.last_stale_action_ts = 0.0
+    ws._watchdog_recover_if_stale()
+    assert ws.stale_resubscribe_count == 1
+    assert sent_payloads[-1]["operation"] == "subscribe"
+
+    ws.stale_resubscribe_count = Config.MARKET_WS_MAX_STALE_RESUBS - 1
+    ws.last_stale_action_ts = 0.0
+    with pytest.raises(RuntimeError, match="watchdog triggered reconnect"):
+        ws._watchdog_recover_if_stale()
+
+
+def test_bb_adx_edge_preserving_worst_buy():
+    import time
+    from pm_bot.models import BtcSnapshot, LiveBook
+    from pm_bot.strategies.bb_adx_strategy import BbAdxStrategy
+
+    strat = BbAdxStrategy()
+    now_ts = time.time()
+    mkt = {
+        "slug": "btc-updown-5m-1796409900",
+        "tokens": {"yes": {"token_id": "t_yes"}, "no": {"token_id": "t_no"}},
+    }
+    yb = LiveBook(token_id="t_yes", best_bid=0.58, best_ask=0.60, tick_size=0.01, last_update_ts=now_ts, source_event="book")
+    nb = LiveBook(token_id="t_no", best_bid=0.39, best_ask=0.41, tick_size=0.01, last_update_ts=now_ts, source_event="book")
+    # Strong structural lead (+110 USD with moderate rv) -> high YES model_prob (~0.82+) and >15c net edge
+    btc = BtcSnapshot(
+        ts_utc="2026-12-05T00:00:00Z",
+        spot_price=50110.0,
+        twap_60s=50105.0,
+        target_price=50000.0,
+        rv_60s_per_sqrt_sec=0.00018,
+    )
+    d = strat.evaluate_entry(mkt, yb, nb, btc, secs_to_close=70.0)
+    assert d is not None
+    assert d.side == "yes"
+    # High-edge trade allows up to +6c slippage (0.66) instead of dying at 0.62 on a 3c live tick!
+    assert d.worst_buy >= 0.65
+    assert d.worst_buy <= 0.78
+
+
+
 

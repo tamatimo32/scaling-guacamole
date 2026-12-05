@@ -105,6 +105,7 @@ class MarketWsClient:
         self.last_msg_ts: float = 0.0
         self.last_book_ts: float = 0.0
         self.last_stale_action_ts: float = 0.0
+        self.last_reconnect_ts: float = 0.0
         self.stale_resubscribe_count: int = 0
         self.on_book_callback = on_book_callback
 
@@ -143,39 +144,79 @@ class MarketWsClient:
                 prev_ask_size=b.prev_ask_size,
             )
 
-    def ensure_assets_subscribed(self, token_ids: list[str]) -> None:
+    def ensure_assets_subscribed(self, token_ids: list[str]) -> bool:
+        """
+        Ensure `token_ids` are subscribed on the Market WebSocket.
+        Returns `True` only when newly-discovered token IDs were added/sent.
+        Uses `"operation": "subscribe"` when sending dynamically over an already-open socket.
+        """
         wanted = {str(t) for t in token_ids if t}
         if not wanted:
-            return
+            return False
         with self.ws_lock:
             if self.ws is None:
+                before = len(self.subscribed_token_ids)
                 self.subscribed_token_ids |= wanted
-                return
+                return len(self.subscribed_token_ids) > before
             missing = sorted(wanted - self.subscribed_token_ids)
             if not missing:
-                return
+                return False
             payload = {
                 "assets_ids": missing,
-                "type": "market",
+                "operation": "subscribe",
                 "custom_feature_enabled": True,
             }
             try:
                 self.ws.send(json.dumps(payload))
                 self.subscribed_token_ids |= set(missing)
                 audit("market_ws_subscribe", token_ids=missing)
+                return True
             except Exception as e:
                 audit("market_ws_subscribe_error", token_ids=missing, error=str(e))
+                return False
 
-    def prune_stale_tokens(self, keep_token_ids: set[str], max_cached_tokens: int = 40) -> None:
-        """Bound memory & reconnect subscription payload over multi-day continuous runs."""
+    def prune_stale_tokens(self, keep_token_ids: set[str], max_cached_tokens: int = 16) -> None:
+        """Bound memory, unsubscribe expired tokens on the live WS, and keep reconnect payloads compact."""
         with self.ws_lock:
             if len(self.subscribed_token_ids) <= max_cached_tokens:
                 return
             keep = {str(t) for t in keep_token_ids if t}
-            stale = self.subscribed_token_ids - keep
+            stale = sorted(self.subscribed_token_ids - keep)
+            if not stale:
+                return
             for tid in stale:
                 self.books.pop(tid, None)
             self.subscribed_token_ids &= keep
+            if self.ws is not None:
+                try:
+                    self.ws.send(
+                        json.dumps(
+                            {
+                                "assets_ids": stale,
+                                "operation": "unsubscribe",
+                            }
+                        )
+                    )
+                except Exception:
+                    pass
+
+    def force_reconnect(self, reason: str = "manual", min_interval_sec: float = 20.0) -> bool:
+        """Close the active socket (throttled) so `_run_ws` immediately opens a fresh initial handshake."""
+        now_ts = time.time()
+        with self.ws_lock:
+            if (now_ts - self.last_reconnect_ts) < min_interval_sec:
+                return False
+            self.last_reconnect_ts = now_ts
+            sock = self.ws
+            self.ws = None
+        if sock is not None:
+            audit("market_ws_force_reconnect", reason=reason)
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return True
+        return False
 
     def _initial_payload(self) -> dict[str, Any]:
         return {
@@ -205,18 +246,24 @@ class MarketWsClient:
                 audit("market_ws_connected", token_ids=payload["assets_ids"])
 
                 while not self.stop_event.is_set():
+                    sock = self.ws
+                    if sock is None:
+                        break
                     try:
-                        raw = self.ws.recv()
+                        raw = sock.recv()
                     except WebSocketTimeoutException:
                         self._watchdog_recover_if_stale()
                         continue
                     self.last_msg_ts = time.time()
                     if raw == "PONG":
+                        # Check book staleness on every PONG too (otherwise 10s PING/PONG prevents recv timeout!)
+                        self._watchdog_recover_if_stale()
                         continue
                     if raw == "PING":
                         with self.ws_lock:
                             if self.ws:
                                 self.ws.send("PONG")
+                        self._watchdog_recover_if_stale()
                         continue
                     try:
                         msg = json.loads(raw)
@@ -256,12 +303,20 @@ class MarketWsClient:
         if (now_ts - self.last_stale_action_ts) < Config.MARKET_WS_STALE_RESUBSCRIBE_SEC:
             return
         self.last_stale_action_ts = now_ts
-        with self.ws_lock:
-            if self.ws:
-                self.ws.send(json.dumps(self._initial_payload()))
         self.stale_resubscribe_count += 1
         if self.stale_resubscribe_count >= Config.MARKET_WS_MAX_STALE_RESUBS:
             raise RuntimeError("Market WS stale watchdog triggered reconnect")
+        with self.ws_lock:
+            if self.ws:
+                self.ws.send(
+                    json.dumps(
+                        {
+                            "assets_ids": sorted(self.subscribed_token_ids),
+                            "operation": "subscribe",
+                            "custom_feature_enabled": True,
+                        }
+                    )
+                )
 
     @staticmethod
     def _extract_targets(ev: dict[str, Any]) -> list[str]:
