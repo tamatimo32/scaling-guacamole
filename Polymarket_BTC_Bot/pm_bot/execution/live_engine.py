@@ -246,17 +246,37 @@ class LiveBotEngine:
                     break
 
         now_ts = time.time()
-        used_rest_fallback = False
+        ws_missing = (yb is None) or (nb is None)
+
+        # Binary complement no-arbitrage sanity check (`YES + NO = $1.00`):
+        # if one token's WS delta lagged behind the other (`|mid_y + mid_n - 1| > 0.06` or `ask_y + ask_n < 0.97`),
+        # refresh both sides via REST immediately so strategy never evaluates a stale/desynced quote.
+        binary_desync = False
+        if yb is not None and nb is not None:
+            if yb.is_crossed or nb.is_crossed:
+                binary_desync = True
+            elif yb.midpoint is not None and nb.midpoint is not None:
+                if abs((yb.midpoint + nb.midpoint) - 1.0) > 0.06:
+                    binary_desync = True
+            elif yb.best_ask is not None and nb.best_ask is not None:
+                if (yb.best_ask + nb.best_ask) < 0.97 or (yb.best_ask + nb.best_ask) > 1.12:
+                    binary_desync = True
+
         need_yes_rest = (
-            yb is None
+            binary_desync
+            or yb is None
+            or yb.is_crossed
             or (now_ts - yb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC
-            or (yb.midpoint is None and yb.source_event != "book")
+            or (yb.midpoint is None and yb.source_event not in {"book", "rest_fallback"})
         )
         need_no_rest = (
-            nb is None
+            binary_desync
+            or nb is None
+            or nb.is_crossed
             or (now_ts - nb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC
-            or (nb.midpoint is None and nb.source_event != "book")
+            or (nb.midpoint is None and nb.source_event not in {"book", "rest_fallback"})
         )
+        ws_degraded = False
         if need_yes_rest and need_no_rest:
             from concurrent.futures import ThreadPoolExecutor
 
@@ -268,12 +288,14 @@ class LiveBotEngine:
                 if yb is not None:
                     rby.ofi_accum = yb.ofi_accum
                 yb = rby
-                used_rest_fallback = True
+                self.market_ws.sync_from_rest_book(rby)
+                ws_degraded = ws_missing or binary_desync
             if rbn is not None:
                 if nb is not None:
                     rbn.ofi_accum = nb.ofi_accum
                 nb = rbn
-                used_rest_fallback = True
+                self.market_ws.sync_from_rest_book(rbn)
+                ws_degraded = ws_missing or binary_desync
         else:
             if need_yes_rest:
                 rb = self.trader.get_live_book_rest(ytid)
@@ -281,14 +303,16 @@ class LiveBotEngine:
                     if yb is not None:
                         rb.ofi_accum = yb.ofi_accum
                     yb = rb
-                    used_rest_fallback = True
+                    self.market_ws.sync_from_rest_book(rb)
+                    ws_degraded = ws_missing or binary_desync
             if need_no_rest:
                 rb = self.trader.get_live_book_rest(ntid)
                 if rb is not None:
                     if nb is not None:
                         rb.ofi_accum = nb.ofi_accum
                     nb = rb
-                    used_rest_fallback = True
+                    self.market_ws.sync_from_rest_book(rb)
+                    ws_degraded = ws_missing or binary_desync
 
         if Config.DRY_RUN and Config.ALLOW_SYNTHETIC_ENTRY_DRY_RUN:
             if yb is None:
@@ -296,7 +320,7 @@ class LiveBotEngine:
             if nb is None:
                 nb = self.trader.get_live_book_synthetic(ntid)
 
-        return yb, nb, used_rest_fallback
+        return yb, nb, ws_degraded
 
     # ------------------------------------------------------------------
     # Entry, Exit & Resolution Execution (with Complete Analytical CSV)
@@ -325,12 +349,14 @@ class LiveBotEngine:
                 allow_fak=Config.ENTRY_FOK_THEN_FAK,
             )
             if not ok_fill:
+                # Immediately update cached WS book with the live L2 REST book observed during FOK check
+                self.market_ws.sync_from_rest_book(self.trader.last_rest_book.get(str(d.token_id)))
                 log(
                     f"[DRY_RUN] ENTRY_FAIL {slug} | strat={d.strategy_name} side={d.side.upper()} "
                     f"ask={d.ask:.3f} worst={d.worst_buy:.3f}: {fill_note}"
                 )
                 self._write_decision_csv("ENTRY_FAIL", market, d, status="dry_run_fok_unfilled", note=fill_note)
-                self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
+                self.set_cooldown(min(0.5, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
                 return False
             oid = f"DRY-{int(time.time() * 1000)}"
             pos = self._build_position_from_fill(market, d, oid, "dry_run_filled", filled_sh, filled_usdc, avg_px)

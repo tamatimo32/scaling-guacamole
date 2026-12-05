@@ -141,7 +141,7 @@ class Config:
     WS_RECONNECT_INITIAL_SEC: int = 3
     WS_RECONNECT_MAX_SEC: int = 60
     MAX_BOOK_AGE_SEC: float = _env_float("MAX_BOOK_AGE_SEC", 2.5)
-    ENTRY_MAX_BOOK_AGE_SEC: float = _env_float("ENTRY_MAX_BOOK_AGE_SEC", 8.0)
+    ENTRY_MAX_BOOK_AGE_SEC: float = _env_float("ENTRY_MAX_BOOK_AGE_SEC", 2.0)
     MARKET_WS_STALE_BOOK_SEC: float = _env_float("MARKET_WS_STALE_BOOK_SEC", 12.0)
     MARKET_WS_STALE_RESUBSCRIBE_SEC: float = _env_float("MARKET_WS_STALE_RESUBSCRIBE_SEC", 4.0)
     MARKET_WS_MAX_STALE_RESUBS: int = _env_int("MARKET_WS_MAX_STALE_RESUBS", 3)
