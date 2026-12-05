@@ -159,6 +159,7 @@ class Config:
     GAMMA_BASE: str = os.getenv("GAMMA_BASE", "https://gamma-api.polymarket.com").strip().rstrip("/")
     DATA_API_V2_BASE: str = os.getenv("POLY_DATA_API_V2_BASE", "https://data-api.polymarket.com/v2").strip().rstrip("/")
     CLOB_HOST: str = os.getenv("CLOB_HOST", "https://clob.polymarket.com").strip().rstrip("/")
+    RELAYER_V2_URL: str = os.getenv("RELAYER_V2_URL", "https://relayer-v2.polymarket.com").strip().rstrip("/")
     WS_URL_MARKET: str = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
     WS_URL_USER: str = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
     WS_URL_POLYBOLT: str = "wss://ws-live-v2.polymarket.com/ws"
@@ -171,11 +172,14 @@ class Config:
     USE_POLYBOLT_WS: bool = _env_bool("USE_POLYBOLT_WS", False)
     CHAIN_ID: int = 137
 
-    # Credentials env var names
+    # Credentials & 2026 Polymarket Relayer / Builder env var names
     ENV_PRIVATE_KEY: str = "POLY_PRIVATE_KEY"
     ENV_FUNDER: str = "POLY_FUNDER"
     ENV_SIGNATURE_TYPE: str = "POLY_SIGNATURE_TYPE"
     ENV_DATA_API_USER: str = "POLY_DATA_API_USER"
+    ENV_RELAYER_API_KEY: str = "RELAYER_API_KEY"
+    ENV_RELAYER_API_KEY_ADDRESS: str = "RELAYER_API_KEY_ADDRESS"
+    ENV_BUILDER_CODE: str = "BUILDER_CODE"
     ENV_BUILDER_KEY: str = "BUILDER_KEY"
     ENV_BUILDER_SECRET: str = "BUILDER_SECRET"
     ENV_BUILDER_PASSPHRASE: str = "BUILDER_PASSPHRASE"

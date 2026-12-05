@@ -194,7 +194,14 @@ def parse_gamma_btc_market(raw: dict[str, Any], slug_prefix: str | None = None) 
             if not isinstance(t, dict):
                 continue
             outcome = str(t.get("outcome") or "").strip().lower()
-            tid = t.get("tokenId") or t.get("token_id") or t.get("clobTokenId") or t.get("id")
+            tid = (
+                t.get("positionId")
+                or t.get("position_id")
+                or t.get("tokenId")
+                or t.get("token_id")
+                or t.get("clobTokenId")
+                or t.get("id")
+            )
             px = sf(t.get("price"))
             if outcome in {"yes", "up"} and tid:
                 token_map["yes"] = {"token_id": str(tid), "price": px}

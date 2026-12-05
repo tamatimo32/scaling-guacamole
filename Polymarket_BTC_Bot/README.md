@@ -47,8 +47,8 @@ Polymarket_BTC_Bot/
    pip install -r requirements.txt
    cp .env.example .env
    ```
-   *(Optional for automatic winning-share CTF redemption in live mode: `pip install poly-web3 py-builder-relayer-client py-builder-signing-sdk`.)*
-4. Edit `Polymarket_BTC_Bot/.env` with `POLY_PRIVATE_KEY` and `POLY_FUNDER` **only when ready for `--live` trading** (`--dry-run` works immediately with zero keys).
+   *(Includes Polymarket's unified 2026 `polymarket-client` SDK supporting **Deposit Wallets**, **Proxy/Safe/EOA auto-detection**, **Protocol V2 & CTF v1 markets**, **`pUSD` collateral**, **`RELAYER_API_KEY` gasless redemptions**, and **`BUILDER_CODE` order attribution**.)*
+4. Edit `Polymarket_BTC_Bot/.env` with `POLY_PRIVATE_KEY`, `POLY_FUNDER` *(optional on Deposit Wallet accounts)*, and `RELAYER_API_KEY` *(from `polymarket.com -> Settings -> API Keys -> Relayer API Keys`)* **only when ready for `--live` trading** (`--dry-run` works immediately with zero keys).
 
 ---
 
