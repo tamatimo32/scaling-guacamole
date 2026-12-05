@@ -20,8 +20,10 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from pm_bot.clients.btc_price_client import BtcPriceClient
+from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
 from pm_bot.clients.gamma_client import GammaClient
 from pm_bot.clients.telegram_notifier import TelegramNotifier
+from pm_bot.clients.trader import RedeemManager, Trader, resolve_builder_code, resolve_relayer_api_key_creds
 from pm_bot.config import Config
 from pm_bot.execution.live_engine import LiveBotEngine
 from pm_bot.strategies.base import create_strategy
@@ -33,13 +35,27 @@ def run_diagnostics() -> int:
     gamma = GammaClient()
     raw = gamma.get_active_btc_5m_markets()
     parsed = [m for m in (parse_gamma_btc_market(r) for r in raw) if m]
-    log(f"[1/2] Gamma active BTC 5m markets found: {len(parsed)}")
+    log(f"[1/3] Gamma active BTC 5m markets found: {len(parsed)}")
     for m in parsed[:3]:
         log(f"      slug={m['slug']} | end={m['end_time'].isoformat()} | target={m['target_price']}")
 
     btc = BtcPriceClient()
     spot, src = btc.get_live_spot()
-    log(f"[2/2] Live BTC spot: {spot} ({src})")
+    log(f"[2/3] Live BTC spot: {spot} ({src})")
+
+    tr = Trader(require_auth=False)
+    r_key, r_addr = resolve_relayer_api_key_creds(verify_remote=bool(tr.authenticated))
+    b_code = resolve_builder_code()
+    bal = tr.get_balance_usdc(force_refresh=True) if tr.authenticated else None
+    redeem_mgr = RedeemManager(tr, PolymarketDataApiV2Client())
+    log(
+        f"[3/3] SDK={tr.sdk_backend} | Auth={'YES' if tr.authenticated else 'NO (read-only)'} | "
+        f"Wallet={tr.funder or 'none'} ({tr.wallet_type}) | "
+        f"RelayerKey={'YES (' + r_addr[:8] + '...)' if (r_key and r_addr) else 'none'} | "
+        f"BuilderCode={'YES' if b_code else 'none'} | "
+        f"Collateral={bal if bal is not None else 'n/a'} USD | "
+        f"Redeem={redeem_mgr.status_summary()}"
+    )
     return 0 if (parsed and spot) else 1
 
 

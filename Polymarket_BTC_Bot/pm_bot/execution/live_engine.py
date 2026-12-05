@@ -10,14 +10,12 @@ import time
 from typing import Any, Optional
 import requests
 
-from py_clob_client.clob_types import OrderType
-
 from pm_bot.clients.btc_price_client import BtcPriceClient
 from pm_bot.clients.clob_ws import MarketWsClient, UserChannelReconciler
 from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
 from pm_bot.clients.gamma_client import GammaClient
 from pm_bot.clients.telegram_notifier import TelegramNotifier
-from pm_bot.clients.trader import RedeemManager, Trader
+from pm_bot.clients.trader import OrderType, RedeemManager, Trader
 from pm_bot.config import Config
 from pm_bot.models import LiveBook, LivePosition, PendingOrder, RuntimeState, TradeDecision
 from pm_bot.strategies.base import BaseStrategy, create_strategy
@@ -260,7 +258,13 @@ class LiveBotEngine:
 
         if not Config.DRY_RUN:
             bal = self.trader.get_balance_usdc(force_refresh=True)
-            log(f"Wallet collateral balance: {bal if bal is not None else 'unknown'} USDC | Auto-redeem: {self.redeem_mgr.status_summary()}")
+            funder_short = f"{self.trader.funder[:10]}..." if self.trader.funder else "auto"
+            bcode_lbl = "active" if self.trader.builder_code else "none"
+            log(
+                f"SDK={self.trader.sdk_backend} | Wallet={funder_short} ({self.trader.wallet_type}) | "
+                f"Collateral={bal if bal is not None else 'unknown'} USD | "
+                f"BuilderCode={bcode_lbl} | Auto-redeem: {self.redeem_mgr.status_summary()}"
+            )
             if bal is not None and bal < Config.MIN_BALANCE_USDC:
                 raise RuntimeError(f"Balance {bal:.2f} USDC < MIN_BALANCE_USDC ({Config.MIN_BALANCE_USDC:.2f})")
             if Config.STARTUP_CANCEL_ALL:
@@ -485,8 +489,9 @@ class LiveBotEngine:
         if not resp or not resp.get("success") or not resp.get("orderID"):
             rb = self.trader.get_live_book_rest(d.token_id)
             self.market_ws.sync_from_rest_book(rb)
-            log(f"[LIVE] ENTRY_FAIL {slug} | side={d.side.upper()} rejected: {resp}")
-            self._write_decision_csv("ENTRY_FAIL", market, d, status="rejected", note=json.dumps(resp or {}))
+            rej_code = str((resp or {}).get("code") or "rejected")
+            log(f"[LIVE] ENTRY_FAIL {slug} | side={d.side.upper()} rejected ({rej_code}): {resp}")
+            self._write_decision_csv("ENTRY_FAIL", market, d, status=rej_code, note=json.dumps(resp or {}))
             self.set_cooldown(min(0.5, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
             return False
 

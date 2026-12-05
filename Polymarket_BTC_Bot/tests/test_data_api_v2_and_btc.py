@@ -593,6 +593,163 @@ def test_live_fok_instant_fill_and_risk_breakers(tmp_path):
         Config.MAX_DAILY_LOSS_USDC = orig_daily
 
 
+def test_polymarket_2026_unified_sdk_relayer_and_builder(monkeypatch):
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
+    from pm_bot.clients.trader import (
+        RedeemManager,
+        Trader,
+        _normalize_creds,
+        resolve_builder_code,
+        resolve_relayer_api_key_creds,
+    )
+    from pm_bot.config import Config
+
+    # 1. ApiKeyCreds (.key) normalization for UserChannelReconciler & PolyBolt
+    creds_obj = SimpleNamespace(key="clob-uuid-key", secret="sec123", passphrase="pass123")
+    assert _normalize_creds(creds_obj) == {
+        "api_key": "clob-uuid-key",
+        "secret": "sec123",
+        "passphrase": "pass123",
+    }
+
+    # 2. Relayer API Key auto-resolution via GET /relayer/api/keys
+    test_pk = "0x" + ("11" * 32)
+    funder_addr = "0x2222222222222222222222222222222222222222"
+    monkeypatch.setenv("RELAYER_API_KEY", "01967c03-b8c8-7000-8f68-8b8eaec6fd3d")
+    monkeypatch.delenv("RELAYER_API_KEY_ADDRESS", raising=False)
+
+    seen_headers = []
+
+    class FakeRelayerSession:
+        def get(self, url, headers=None, timeout=4):
+            seen_headers.append((url, dict(headers or {})))
+            cand = (headers or {}).get("RELAYER_API_KEY_ADDRESS", "")
+            if cand.lower() == funder_addr.lower():
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: [{"apiKey": "01967c03-b8c8-7000-8f68-8b8eaec6fd3d", "address": funder_addr}],
+                )
+            return SimpleNamespace(status_code=401, json=lambda: {"error": "invalid authorization"})
+
+    r_key, r_addr = resolve_relayer_api_key_creds(
+        private_key=test_pk,
+        funder_address=funder_addr,
+        verify_remote=True,
+        session=FakeRelayerSession(),  # type: ignore[arg-type]
+    )
+    assert r_key == "01967c03-b8c8-7000-8f68-8b8eaec6fd3d"
+    assert r_addr == funder_addr
+    assert len(seen_headers) == 2  # probed signer first (401), then matched funder (200)!
+
+    # 3. 2026 Builder Code validation (`0x` + 64 hex chars)
+    valid_bcode = "0x" + ("ab" * 32)
+    monkeypatch.setenv("BUILDER_CODE", valid_bcode)
+    assert resolve_builder_code() == valid_bcode
+    monkeypatch.setenv("BUILDER_CODE", "not-a-valid-hex-builder-code")
+    assert resolve_builder_code() is None
+
+    # 4. Unified SecureClient execution, balance, order lookup & gasless redemption
+    placed_orders = []
+    redeemed_cids = []
+
+    class StubUnifiedSecureClient:
+        _is_unified_polymarket_client = True
+        _is_secure_polymarket_client = True
+
+        def get_balance_allowance(self, *, asset_type, asset_id=None, token_id=None):
+            return SimpleNamespace(balance=31_000_000, allowances={"0xrouter": 100_000_000})
+
+        def place_market_order(
+            self,
+            *,
+            asset_id=None,
+            token_id=None,
+            side,
+            amount=None,
+            shares=None,
+            max_price=None,
+            min_price=None,
+            order_type="FAK",
+            builder_code=None,
+        ):
+            placed_orders.append(
+                {
+                    "asset_id": asset_id,
+                    "side": side,
+                    "amount": amount,
+                    "max_price": max_price,
+                    "order_type": order_type,
+                    "builder_code": builder_code,
+                }
+            )
+            if asset_id == "tok_reject":
+                return SimpleNamespace(ok=False, code="fok_not_filled", message="FOK killed")
+            return SimpleNamespace(
+                ok=True,
+                order_id="0xord_v2",
+                status="matched",
+                making_amount=Decimal("5.00"),
+                taking_amount=Decimal("8.00"),
+                trade_ids=("t1",),
+                transactions_hashes=("0xtx1",),
+            )
+
+        def get_order(self, *, order_id):
+            return SimpleNamespace(
+                id=order_id,
+                status="matched",
+                price=Decimal("0.625"),
+                original_size=Decimal("8.0"),
+                size_matched=Decimal("8.0"),
+                associate_trades=("t1",),
+            )
+
+        def redeem_positions(self, *, condition_id=None, market_id=None, position_id=None, metadata=None):
+            redeemed_cids.append(condition_id)
+            return SimpleNamespace(
+                transaction_hash="0xredeemtx123",
+                wait=lambda: SimpleNamespace(transaction_hash="0xredeemtx123", transaction_id="relayer-1"),
+            )
+
+    tr = Trader(require_auth=False)
+    tr.authenticated = True
+    tr.client = StubUnifiedSecureClient()
+    tr.wallet_type = "DEPOSIT_WALLET"
+    tr.relayer_auth_mode = "relayer_api_key(0x222222...)"
+    tr.builder_code = valid_bcode
+
+    assert tr.get_balance_usdc(force_refresh=True) == 31.00
+
+    ok_resp = tr.buy_market("tok_v2_up", 5.0, 0.65)
+    assert ok_resp["success"] is True
+    assert ok_resp["orderID"] == "0xord_v2"
+    assert ok_resp["takingAmount"] == "8.00"
+    assert placed_orders[-1]["builder_code"] == valid_bcode
+    assert placed_orders[-1]["order_type"] == "FOK"
+
+    rej_resp = tr.buy_market("tok_reject", 5.0, 0.65)
+    assert rej_resp["success"] is False
+    assert rej_resp["code"] == "fok_not_filled"
+
+    oinfo = tr.get_order("0xord_v2")
+    assert oinfo["size_matched"] == "8.0"
+
+    try:
+        Config.set_dry_run(False)
+        tr.adjust_cached_balance(-5.0)
+        assert tr.get_balance_usdc() == 26.0
+        rm = RedeemManager(tr, PolymarketDataApiV2Client())
+        assert "READY (Unified SDK" in rm.status_summary()
+        assert rm.try_redeem("0xcond1234567890abcdef", "btc-updown-5m-test") is True
+        assert redeemed_cids == ["0xcond1234567890abcdef"]
+        assert tr.get_balance_usdc() == 31.0  # Cache invalidated by redemption -> refreshed!
+    finally:
+        Config.set_dry_run(True)
+
+
+
 
 
 
