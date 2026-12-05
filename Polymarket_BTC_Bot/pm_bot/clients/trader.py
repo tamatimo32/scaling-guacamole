@@ -57,6 +57,7 @@ class Trader:
         self.authenticated = False
         self.funder = funder
         self.creds: dict[str, Any] = {}
+        self.last_rest_book: dict[str, LiveBook] = {}
 
         if private_key and funder:
             self.client = ClobClient(
@@ -96,7 +97,7 @@ class Trader:
             bb, bsz = best_bid_and_size(bids)
             ba, asz = best_ask_and_size(asks)
             tick = sf(getattr(ob, "tick_size", None), 0.01) or 0.01
-            return LiveBook(
+            lb = LiveBook(
                 token_id=str(token_id),
                 best_bid=bb,
                 best_ask=ba,
@@ -106,6 +107,8 @@ class Trader:
                 last_update_ts=time.time(),
                 source_event="rest_fallback",
             )
+            self.last_rest_book[str(token_id)] = lb
+            return lb
         except Exception:
             return None
 
@@ -128,12 +131,25 @@ class Trader:
             ob = self.client.get_order_book(str(token_id))
             asks = getattr(ob, "asks", None) if ob is not None else None
             if asks is not None:
+                bids = getattr(ob, "bids", None) or []
+                cur_bb, cur_bsz = best_bid_and_size(bids)
+                cur_ba, cur_asz = best_ask_and_size(asks)
+                tick = sf(getattr(ob, "tick_size", None), 0.01) or 0.01
+                self.last_rest_book[str(token_id)] = LiveBook(
+                    token_id=str(token_id),
+                    best_bid=cur_bb,
+                    best_ask=cur_ba,
+                    best_bid_size=cur_bsz,
+                    best_ask_size=cur_asz,
+                    tick_size=tick,
+                    last_update_ts=time.time(),
+                    source_event="rest_fallback",
+                )
                 sh, spent, avg_px, avail_usdc = sweep_asks_for_usdc(asks, stake_usdc, worst_price)
                 if spent + 1e-6 >= stake_usdc and sh > 0.0:
                     return True, sh, spent, avg_px, f"simulated_l2_fill(vwap={avg_px:.4f})"
                 if allow_fak and sh > 0.0:
                     return True, sh, spent, avg_px, f"simulated_l2_fak_partial(vwap={avg_px:.4f})"
-                cur_ba, _ = best_ask_and_size(asks)
                 ba_str = f"{cur_ba:.3f}" if cur_ba is not None else "None"
                 return (
                     False,

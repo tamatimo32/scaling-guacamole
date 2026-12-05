@@ -330,6 +330,30 @@ class MarketWsClient:
             out.extend(str(x) for x in aids if x is not None)
         return list(dict.fromkeys(out))
 
+    def sync_from_rest_book(self, rb: Optional[LiveBook]) -> None:
+        """Write a fresh REST L2 snapshot back into the WS cache (preserving rolling OFI)."""
+        if rb is None or not rb.token_id:
+            return
+        tid = str(rb.token_id)
+        with self.ws_lock:
+            cur = self.books.get(tid)
+            ofi_keep = cur.ofi_accum if cur is not None else rb.ofi_accum
+            self.books[tid] = LiveBook(
+                token_id=tid,
+                best_bid=rb.best_bid,
+                best_ask=rb.best_ask,
+                best_bid_size=rb.best_bid_size,
+                best_ask_size=rb.best_ask_size,
+                tick_size=rb.tick_size or (cur.tick_size if cur is not None else 0.01),
+                last_update_ts=rb.last_update_ts or time.time(),
+                source_event=rb.source_event or "rest_fallback",
+                ofi_accum=ofi_keep,
+                prev_bid=rb.best_bid,
+                prev_ask=rb.best_ask,
+                prev_bid_size=rb.best_bid_size,
+                prev_ask_size=rb.best_ask_size,
+            )
+
     def _upsert_book(
         self,
         token_id: str,
@@ -340,9 +364,14 @@ class MarketWsClient:
         event_ts: Any = None,
         best_bid_size: Optional[float] = None,
         best_ask_size: Optional[float] = None,
+        *,
+        bid_present: Optional[bool] = None,
+        ask_present: Optional[bool] = None,
     ) -> None:
         tid = str(token_id)
         snap: Optional[LiveBook] = None
+        has_bid_key = (best_bid is not None) if bid_present is None else bid_present
+        has_ask_key = (best_ask is not None) if ask_present is None else ask_present
         with self.ws_lock:
             book = self.books.get(tid)
             if book is None:
@@ -351,25 +380,51 @@ class MarketWsClient:
 
             if event_type == "book":
                 # Full L2 snapshot: empty side genuinely means None (do not carry over stale quote)
-                new_bid = sf(best_bid)
-                new_ask = sf(best_ask)
-                new_bid_sz = best_bid_size
-                new_ask_sz = best_ask_size
+                parsed_bid = sf(best_bid)
+                parsed_ask = sf(best_ask)
+                new_bid = parsed_bid if (parsed_bid is not None and parsed_bid > 0.0) else None
+                new_ask = parsed_ask if (parsed_ask is not None and parsed_ask > 0.0) else None
+                new_bid_sz = best_bid_size if new_bid is not None else None
+                new_ask_sz = best_ask_size if new_ask is not None else None
             else:
-                new_bid = sf(best_bid, book.best_bid)
-                new_ask = sf(best_ask, book.best_ask)
+                parsed_bid = sf(best_bid)
+                parsed_ask = sf(best_ask)
+                if has_bid_key:
+                    new_bid = parsed_bid if (parsed_bid is not None and parsed_bid > 0.0) else None
+                else:
+                    new_bid = book.best_bid
+                if has_ask_key:
+                    new_ask = parsed_ask if (parsed_ask is not None and parsed_ask > 0.0) else None
+                else:
+                    new_ask = book.best_ask
+
+                # Crossed-book invalidation on one-sided deltas:
+                # if a fresh bid swept at/above the cached ask, the old ask was lifted and is no longer resting!
+                if has_bid_key and not has_ask_key and new_bid is not None and new_ask is not None and new_bid >= new_ask - 1e-9:
+                    new_ask = None
+                elif has_ask_key and not has_bid_key and new_ask is not None and new_bid is not None and new_ask <= new_bid + 1e-9:
+                    new_bid = None
+                elif new_bid is not None and new_ask is not None and new_ask < new_bid - 1e-9:
+                    # Both present yet crossed -> invalidate stale side
+                    new_bid = None
+                    new_ask = None
+
                 # Only carry over top-of-book size across delta events when the quote stayed on the SAME price level;
                 # if best_bid/best_ask moved to a new price without explicit size, clear stale size from the old level.
-                if best_bid_size is not None:
+                if new_bid is None:
+                    new_bid_sz = None
+                elif best_bid_size is not None:
                     new_bid_sz = best_bid_size
-                elif new_bid is not None and book.best_bid is not None and abs(new_bid - book.best_bid) < 1e-9:
+                elif book.best_bid is not None and abs(new_bid - book.best_bid) < 1e-9:
                     new_bid_sz = book.best_bid_size
                 else:
                     new_bid_sz = None
 
-                if best_ask_size is not None:
+                if new_ask is None:
+                    new_ask_sz = None
+                elif best_ask_size is not None:
                     new_ask_sz = best_ask_size
-                elif new_ask is not None and book.best_ask is not None and abs(new_ask - book.best_ask) < 1e-9:
+                elif book.best_ask is not None and abs(new_ask - book.best_ask) < 1e-9:
                     new_ask_sz = book.best_ask_size
                 else:
                     new_ask_sz = None
@@ -404,10 +459,12 @@ class MarketWsClient:
             book.tick_size = sf(tick_size, book.tick_size) or 0.01
             # Do not mark an uninitialized book fresh on metadata-only events (`tick_size_change`),
             # otherwise `fetch_market_books` would skip the REST snapshot fallback.
-            has_quote_update = (best_bid is not None) or (best_ask is not None) or (event_type == "book")
+            # Stamp local receipt `time.time()` so Windows/NTP clock skew never distorts book age checks.
+            has_quote_update = has_bid_key or has_ask_key or (event_type == "book")
             if has_quote_update or (book.best_bid is not None and book.best_ask is not None):
-                ts_val = normalize_epoch_sec(event_ts)
-                book.last_update_ts = ts_val if ts_val > 0 else time.time()
+                now_wall = time.time()
+                _ = event_ts  # retained in signature for audit/backwards-compat
+                book.last_update_ts = now_wall
             book.source_event = event_type
             self.last_book_ts = time.time()
             self.stale_resubscribe_count = 0
@@ -444,7 +501,8 @@ class MarketWsClient:
                 for tid in targets:
                     self._upsert_book(
                         tid, bb, ba, ev.get("tick_size"), "book",
-                        ev.get("timestamp") or ev.get("ts"), bsz, asz
+                        ev.get("timestamp") or ev.get("ts"), bsz, asz,
+                        bid_present=True, ask_present=True,
                     )
             elif ev_type == "price_change" or isinstance(ev.get("price_changes") or ev.get("changes"), list):
                 fallback_targets = self._extract_targets(ev)
@@ -452,7 +510,9 @@ class MarketWsClient:
                 for pc in (ev.get("price_changes") or ev.get("changes") or []):
                     if not isinstance(pc, dict):
                         continue
-                    if "best_bid" not in pc and "best_ask" not in pc:
+                    has_b = "best_bid" in pc
+                    has_a = "best_ask" in pc
+                    if not has_b and not has_a:
                         continue
                     pc_targets = self._extract_targets(pc) or fallback_targets
                     pc_bid = pc.get("best_bid")
@@ -472,9 +532,13 @@ class MarketWsClient:
                             pc.get("timestamp") or ev_ts,
                             best_bid_size=pc_bid_sz,
                             best_ask_size=pc_ask_sz,
+                            bid_present=has_b,
+                            ask_present=has_a,
                         )
             elif ev_type in {"best_bid_ask", "tick_size_change"} or ("best_bid" in ev or "best_ask" in ev):
                 targets = self._extract_targets(ev)
+                has_b = "best_bid" in ev
+                has_a = "best_ask" in ev
                 for tid in targets:
                     self._upsert_book(
                         tid,
@@ -483,6 +547,8 @@ class MarketWsClient:
                         ev.get("tick_size") or ev.get("new_tick_size"),
                         ev_type or "best_bid_ask",
                         ev.get("timestamp") or ev.get("ts"),
+                        bid_present=has_b,
+                        ask_present=has_a,
                     )
 
 

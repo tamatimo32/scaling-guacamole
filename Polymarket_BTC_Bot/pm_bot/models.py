@@ -23,14 +23,22 @@ class LiveBook:
     prev_ask_size: Optional[float] = None
 
     @property
+    def is_crossed(self) -> bool:
+        return (
+            self.best_bid is not None
+            and self.best_ask is not None
+            and self.best_ask < self.best_bid - 1e-9
+        )
+
+    @property
     def midpoint(self) -> Optional[float]:
-        if self.best_bid is not None and self.best_ask is not None:
+        if self.best_bid is not None and self.best_ask is not None and not self.is_crossed:
             return 0.5 * (self.best_bid + self.best_ask)
         return None
 
     @property
     def spread(self) -> Optional[float]:
-        if self.best_bid is not None and self.best_ask is not None:
+        if self.best_bid is not None and self.best_ask is not None and not self.is_crossed:
             return max(0.0, self.best_ask - self.best_bid)
         return None
 

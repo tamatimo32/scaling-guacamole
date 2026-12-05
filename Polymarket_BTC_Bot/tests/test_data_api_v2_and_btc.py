@@ -329,5 +329,103 @@ def test_bb_adx_edge_preserving_worst_buy():
     assert d.worst_buy <= 0.78
 
 
+def test_crossed_book_invalidation_and_rest_sync():
+    import time
+    from pm_bot.clients.clob_ws import MarketWsClient
+    from pm_bot.models import LiveBook
+
+    # 1. Direct LiveBook crossed guard: best_bid=0.84 > best_ask=0.66 must NOT report spread=0.0!
+    crossed = LiveBook(token_id="t1", best_bid=0.84, best_ask=0.66, last_update_ts=time.time())
+    assert crossed.is_crossed is True
+    assert crossed.midpoint is None
+    assert crossed.spread is None
+
+    # 2. One-sided WS delta jumping bid past cached ask invalidates stale ask immediately
+    ws = MarketWsClient()
+    ws._handle_msg({
+        "event_type": "book",
+        "asset_id": "tok_yes",
+        "bids": [{"price": "0.64", "size": "50"}],
+        "asks": [{"price": "0.66", "size": "50"}],
+        "timestamp": "1796480000",
+    })
+    ws.books["tok_yes"].ofi_accum = 12.5
+    ws._handle_msg({
+        "event_type": "price_change",
+        "price_changes": [{"asset_id": "tok_yes", "best_bid": "0.83"}],
+        "timestamp": "1796480002",
+    })
+    b1 = ws.get_live_book("tok_yes")
+    assert b1.best_bid == 0.83
+    assert b1.best_ask is None  # Stale 0.66 ask invalidated!
+
+    # 3. Explicit empty ask (`""`) in price_change clears ask instead of preserving old quote
+    ws._handle_msg({
+        "event_type": "price_change",
+        "price_changes": [{"asset_id": "tok_yes", "best_bid": "0.70", "best_ask": "0.72"}],
+    })
+    assert ws.get_live_book("tok_yes").best_ask == 0.72
+    ws._handle_msg({
+        "event_type": "price_change",
+        "price_changes": [{"asset_id": "tok_yes", "best_bid": "0.70", "best_ask": ""}],
+    })
+    assert ws.get_live_book("tok_yes").best_ask is None
+
+    # 4. Syncing from fresh REST L2 book updates quotes while preserving rolling OFI
+    prev_ofi = ws.get_live_book("tok_yes").ofi_accum
+    ws.sync_from_rest_book(
+        LiveBook(token_id="tok_yes", best_bid=0.83, best_ask=0.85, best_bid_size=100.0, best_ask_size=120.0, last_update_ts=time.time())
+    )
+    b2 = ws.get_live_book("tok_yes")
+    assert b2.best_bid == 0.83 and b2.best_ask == 0.85
+    assert abs(b2.ofi_accum - prev_ofi) < 1e-9
+
+
+def test_fetch_market_books_binary_desync_and_quiet_refresh():
+    import time
+    from pm_bot.execution.live_engine import LiveBotEngine
+    from pm_bot.models import LiveBook
+
+    eng = LiveBotEngine.__new__(LiveBotEngine)
+    from pm_bot.clients.clob_ws import MarketWsClient
+
+    eng.market_ws = MarketWsClient()
+
+    class StubTrader:
+        def __init__(self):
+            self.calls = []
+
+        def get_live_book_rest(self, tid):
+            self.calls.append(tid)
+            if tid == "ty":
+                return LiveBook(token_id="ty", best_bid=0.82, best_ask=0.84, last_update_ts=time.time(), source_event="rest_fallback")
+            return LiveBook(token_id="tn", best_bid=0.16, best_ask=0.18, last_update_ts=time.time(), source_event="rest_fallback")
+
+    eng.trader = StubTrader()
+    mkt = {"tokens": {"yes": {"token_id": "ty"}, "no": {"token_id": "tn"}}}
+
+    # Case A: Fresh WS books (<2s old), EXCEPT YES ask lagged at 0.66 while NO is already 0.16/0.18 -> binary_desync!
+    now_ts = time.time()
+    eng.market_ws.books["ty"] = LiveBook(token_id="ty", best_bid=0.64, best_ask=0.66, ofi_accum=5.0, last_update_ts=now_ts, source_event="price_change")
+    eng.market_ws.books["tn"] = LiveBook(token_id="tn", best_bid=0.16, best_ask=0.18, ofi_accum=-3.0, last_update_ts=now_ts, source_event="price_change")
+
+    yb, nb, ws_degraded = eng.fetch_market_books(mkt)
+    assert ws_degraded is True
+    assert yb.best_ask == 0.84 and nb.best_ask == 0.18
+    assert yb.ofi_accum == 5.0
+    # And WS cache was immediately healed from REST!
+    assert eng.market_ws.get_live_book("ty").best_ask == 0.84
+
+    # Case B: Calm market where WS quotes are valid (0.83 + 0.17 = 1.00) and simply >2.0s quiet -> refreshes REST WITHOUT ws_degraded!
+    eng.trader.calls.clear()
+    eng.market_ws.books["ty"].last_update_ts = now_ts - 3.0
+    eng.market_ws.books["tn"].last_update_ts = now_ts - 3.0
+    yb2, nb2, ws_degraded2 = eng.fetch_market_books(mkt)
+    assert len(eng.trader.calls) == 2
+    assert ws_degraded2 is False
+
+
+
+
 
 
