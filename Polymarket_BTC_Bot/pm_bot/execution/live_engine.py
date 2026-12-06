@@ -16,7 +16,7 @@ from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
 from pm_bot.clients.gamma_client import GammaClient
 from pm_bot.clients.telegram_notifier import TelegramNotifier
 from pm_bot.clients.trader import OrderType, RedeemManager, Trader
-from pm_bot.config import Config
+from pm_bot.config import Config, _strategy_data_path, normalize_strategy_name
 from pm_bot.models import LiveBook, LivePosition, PendingOrder, RuntimeState, TradeDecision
 from pm_bot.strategies.base import BaseStrategy, create_strategy
 from pm_bot.strategies.quant_math import polymarket_taker_fee_usdc
@@ -44,6 +44,13 @@ class LiveBotEngine:
 
     def __init__(self, strategy: Optional[BaseStrategy] = None) -> None:
         self.strategy: BaseStrategy = strategy or create_strategy(Config.ACTIVE_STRATEGY)
+        # If caller injected an explicit strategy object without overriding STATE_FILE (e.g. in custom scripts),
+        # bind runtime files to `(Config.DRY_RUN, self.strategy.name)` so strategies never share files.
+        default_bound_state = _strategy_data_path(Config.DRY_RUN, Config.ACTIVE_STRATEGY, "state.json")
+        if normalize_strategy_name(self.strategy.name) != normalize_strategy_name(Config.ACTIVE_STRATEGY):
+            if Path(Config.STATE_FILE).resolve() == Path(default_bound_state).resolve():
+                Config.set_strategy(self.strategy.name)
+
         self._state_lock = threading.Lock()
         self.state: RuntimeState = self._load_state()
         self.shutdown_requested: bool = False
@@ -67,7 +74,18 @@ class LiveBotEngine:
         self._portfolio_ref_usdc: Optional[float] = None
         self._last_portfolio_check_ts: float = 0.0
         self._unredeemed_win_until_ts: float = 0.0
+        self._last_pending_redeem_try_ts: float = 0.0
         self._rest_fallback_streak: dict[str, int] = {}
+        self._order_attempts_by_slug: dict[str, int] = {}
+
+    def _strategy_key(self) -> str:
+        strat_obj = getattr(self, "strategy", None)
+        raw = getattr(strat_obj, "name", None) or Config.ACTIVE_STRATEGY
+        return normalize_strategy_name(raw)
+
+    @staticmethod
+    def _uses_quant_twap(strategy_name: Optional[str]) -> bool:
+        return normalize_strategy_name(strategy_name) in {"quant", "bb_adx", "meta_ens"}
 
     # ------------------------------------------------------------------
     # State Persistence
@@ -75,6 +93,7 @@ class LiveBotEngine:
 
     def _load_state(self) -> RuntimeState:
         want_mode = "DRY_RUN" if Config.DRY_RUN else "LIVE"
+        want_strat = self._strategy_key()
         p = Path(Config.STATE_FILE)
         raw: Optional[dict[str, Any]] = None
 
@@ -82,32 +101,27 @@ class LiveBotEngine:
             try:
                 cand = json.loads(p.read_text(encoding="utf-8"))
                 file_mode = str(cand.get("mode") or "").strip().upper()
-                # Strictly refuse cross-mode state loading so DRY_RUN and LIVE never intermingle
-                if not file_mode or file_mode == want_mode:
-                    raw = cand
+                file_strat_raw = str(cand.get("strategy") or "").strip()
+                file_strat = normalize_strategy_name(file_strat_raw) if file_strat_raw else ""
+                # Strictly refuse cross-mode or cross-strategy state loading so modes & strategies never intermingle
+                if file_mode and file_mode != want_mode:
+                    log(f"Ignoring {file_mode} state in {p}; initializing clean {want_mode} ({want_strat}) state.")
+                elif file_strat and file_strat != want_strat:
+                    log(f"Ignoring strategy={file_strat} state in {p}; initializing clean {want_strat} state.")
                 else:
-                    log(f"Ignoring {file_mode} state in {p}; initializing clean {want_mode} state.")
+                    raw = cand
             except Exception:
                 raw = None
-        elif Config.DRY_RUN:
-            # One-time seamless carry-over of legacy dry-run state (`data/live_state.json`) into `dry_run_state.json`
-            legacy_p = Path(getattr(Config, "LEGACY_STATE_FILE", ""))
-            if legacy_p.exists() and legacy_p.resolve() != p.resolve():
-                try:
-                    cand = json.loads(legacy_p.read_text(encoding="utf-8"))
-                    if str(cand.get("mode") or "DRY_RUN").strip().upper() == "DRY_RUN":
-                        raw = cand
-                except Exception:
-                    raw = None
 
         if raw is None:
-            st = RuntimeState(day_utc=today_utc_str(), mode=want_mode)
+            st = RuntimeState(day_utc=today_utc_str(), mode=want_mode, strategy=want_strat)
             self._save_state_unlocked(st)
             return st
         try:
             st = RuntimeState(
                 day_utc=raw.get("day_utc", today_utc_str()),
                 mode=want_mode,
+                strategy=want_strat,
                 realized_pnl_today=float(raw.get("realized_pnl_today", 0.0)),
                 realized_pnl_total=float(raw.get("realized_pnl_total", 0.0)),
                 consecutive_losses=int(raw.get("consecutive_losses", 0)),
@@ -115,6 +129,7 @@ class LiveBotEngine:
                 halted=bool(raw.get("halted", False)),
                 halt_reason=str(raw.get("halt_reason", "")),
                 traded_slugs=list(raw.get("traded_slugs", [])),
+                pending_redeems=list(raw.get("pending_redeems", [])),
                 position=raw.get("position"),
                 pending_order=raw.get("pending_order"),
             )
@@ -128,7 +143,7 @@ class LiveBotEngine:
             self._save_state_unlocked(st)
             return st
         except Exception:
-            return RuntimeState(day_utc=today_utc_str(), mode=want_mode)
+            return RuntimeState(day_utc=today_utc_str(), mode=want_mode, strategy=want_strat)
 
     def _save_state_unlocked(self, st: RuntimeState) -> None:
         p = Path(Config.STATE_FILE)
@@ -185,9 +200,73 @@ class LiveBotEngine:
             self.state.halted = True
             self.state.halt_reason = reason
             self._save_state_unlocked(self.state)
-        log(f"HALTED: {reason}")
-        audit("bot_halted", reason=reason)
-        self.telegram.notify_alert(mode=self._mode_label(), title="BOT HALTED", detail=reason)
+        log(f"HALTED [{self._strategy_key()}]: {reason}")
+        audit("bot_halted", strategy=self._strategy_key(), reason=reason)
+        self.telegram.notify_alert(
+            mode=self._mode_label(),
+            title="BOT HALTED",
+            detail=reason,
+            strategy=self._strategy_key(),
+        )
+
+    def enqueue_pending_redeem(self, condition_id: str, market_slug: str) -> None:
+        if not condition_id:
+            return
+        with self._state_lock:
+            existing = {str(item.get("condition_id") or "").lower() for item in self.state.pending_redeems}
+            if condition_id.lower() in existing:
+                return
+            self.state.pending_redeems.append(
+                {
+                    "condition_id": condition_id,
+                    "market_slug": market_slug,
+                    "queued_ts": round(time.time(), 2),
+                    "attempts": 0,
+                }
+            )
+            self.state.pending_redeems = self.state.pending_redeems[-50:]
+            self._save_state_unlocked(self.state)
+
+    def drain_pending_redeems(self, *, min_interval_sec: float = 15.0) -> None:
+        if Config.DRY_RUN:
+            return
+        now_ts = time.time()
+        last_try = getattr(self, "_last_pending_redeem_try_ts", 0.0)
+        if (now_ts - last_try) < min_interval_sec:
+            return
+        with self._state_lock:
+            queue = list(self.state.pending_redeems)
+        if not queue:
+            return
+        self._last_pending_redeem_try_ts = now_ts
+        remaining: list[dict[str, Any]] = []
+        any_redeemed = False
+        for item in queue:
+            cid = str(item.get("condition_id") or "").strip()
+            slug = str(item.get("market_slug") or cid[:16])
+            queued_ts = float(item.get("queued_ts") or now_ts)
+            attempts = int(item.get("attempts") or 0) + 1
+            if not cid or (now_ts - queued_ts) > 21_600.0 or attempts > 60:
+                continue
+            if self.redeem_mgr.try_redeem(cid, slug):
+                any_redeemed = True
+                log(f"[LIVE] Deferred auto-redeem succeeded for {slug} ({cid[:14]}...)")
+            else:
+                remaining.append(
+                    {
+                        "condition_id": cid,
+                        "market_slug": slug,
+                        "queued_ts": queued_ts,
+                        "attempts": attempts,
+                    }
+                )
+        with self._state_lock:
+            self.state.pending_redeems = remaining
+            self._save_state_unlocked(self.state)
+        if any_redeemed:
+            self.trader.invalidate_balance_cache()
+            if not remaining:
+                self._unredeemed_win_until_ts = 0.0
 
     # ------------------------------------------------------------------
     # Portfolio & Risk Checks
@@ -318,18 +397,25 @@ class LiveBotEngine:
                 if (yb.best_ask + nb.best_ask) < 0.97 or (yb.best_ask + nb.best_ask) > 1.12:
                     binary_desync = True
 
+        rest_max_age = min(
+            float(Config.ENTRY_MAX_BOOK_AGE_SEC),
+            max(0.20, float(getattr(Config, "REST_FALLBACK_MAX_AGE_SEC", 0.50))),
+        )
+        yb_max_age = rest_max_age if (yb is not None and yb.source_event == "rest_fallback") else Config.ENTRY_MAX_BOOK_AGE_SEC
+        nb_max_age = rest_max_age if (nb is not None and nb.source_event == "rest_fallback") else Config.ENTRY_MAX_BOOK_AGE_SEC
+
         need_yes_rest = (
             binary_desync
             or yb is None
             or yb.is_crossed
-            or (now_ts - yb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC
+            or (now_ts - yb.last_update_ts) > yb_max_age
             or (yb.midpoint is None and yb.source_event not in {"book", "rest_fallback"})
         )
         need_no_rest = (
             binary_desync
             or nb is None
             or nb.is_crossed
-            or (now_ts - nb.last_update_ts) > Config.ENTRY_MAX_BOOK_AGE_SEC
+            or (now_ts - nb.last_update_ts) > nb_max_age
             or (nb.midpoint is None and nb.source_event not in {"book", "rest_fallback"})
         )
         ws_degraded = False
@@ -389,15 +475,25 @@ class LiveBotEngine:
     def place_entry(self, market: dict[str, Any], d: TradeDecision) -> bool:
         slug = market["slug"]
         cond_id = market["condition_id"]
+        max_mkt_attempts = int(getattr(Config, "ENTRY_MAX_ATTEMPTS_PER_MARKET", 1) or 0)
+        attempts_map = getattr(self, "_order_attempts_by_slug", None)
+        if attempts_map is None:
+            attempts_map = {}
+            self._order_attempts_by_slug = attempts_map
+        if max_mkt_attempts > 0 and attempts_map.get(slug, 0) >= max_mkt_attempts:
+            return False
+
         if not Config.DRY_RUN and Config.MIN_BALANCE_USDC > 0:
             bal = self.trader.get_balance_usdc()
             if bal is not None and bal < (d.stake_usdc + Config.MIN_BALANCE_USDC):
                 log(f"Skipping entry on {slug}: insufficient USDC ({bal:.2f})")
                 return False
 
-        # Pre-flight 0ms WS check + $2.00 minimum depth guard right before network send
+        # Pre-flight 0ms WS check + crash-through abort + $2.00 minimum depth guard right before network send
         use_fak = bool(getattr(Config, "ENTRY_USE_FAK", True) or Config.ENTRY_FOK_THEN_FAK)
         min_fak_usdc = min(float(d.stake_usdc), max(0.0, float(getattr(Config, "ENTRY_MIN_FAK_DEPTH_USDC", 2.0))))
+        max_crash_drop = float(getattr(Config, "ENTRY_MAX_FAVORABLE_DROP", 0.03))
+        min_bid_ratio = float(getattr(Config, "ENTRY_MIN_BID_DEPTH_RATIO", 0.10))
         ws_mgr = getattr(self, "market_ws", None)
         latest_ws = ws_mgr.get_live_book(d.token_id) if ws_mgr is not None else None
         cur_ask = latest_ws.best_ask if (latest_ws is not None and latest_ws.best_ask is not None) else d.ask
@@ -410,6 +506,29 @@ class LiveBotEngine:
             )
             self.set_cooldown(0.20)
             return False
+
+        if max_crash_drop > 0.0 and cur_ask < (d.ask - max_crash_drop - 1e-9):
+            log(
+                f"[{self._mode_label()}] Skip {slug}: adverse ask crash {d.ask:.3f} -> {cur_ask:.3f} "
+                f"(>{max_crash_drop:.3f} drop) before order send"
+            )
+            self.set_cooldown(0.35)
+            return False
+
+        if (
+            latest_ws is not None
+            and latest_ws.best_bid_size is not None
+            and latest_ws.best_ask_size is not None
+            and latest_ws.best_ask_size >= 100.0
+        ):
+            bid_ratio = latest_ws.best_bid_size / max(1e-6, latest_ws.best_bid_size + latest_ws.best_ask_size)
+            if bid_ratio < min_bid_ratio:
+                log(
+                    f"[{self._mode_label()}] Skip {slug}: severe L1 ask wall right before send "
+                    f"(bid_ratio={bid_ratio:.1%}, bid_sz={latest_ws.best_bid_size:.1f}, ask_sz={latest_ws.best_ask_size:.1f})"
+                )
+                self.set_cooldown(0.35)
+                return False
 
         if (
             use_fak
@@ -437,6 +556,7 @@ class LiveBotEngine:
                 min_fill_usdc=(min_fak_usdc if use_fak else 0.0),
             )
             if not ok_fill:
+                attempts_map[slug] = attempts_map.get(slug, 0) + 1
                 # Immediately update cached WS book with the live L2 REST book observed during FOK/FAK check
                 if ws_mgr is not None:
                     ws_mgr.sync_from_rest_book(self.trader.last_rest_book.get(str(d.token_id)))
@@ -509,6 +629,7 @@ class LiveBotEngine:
                     rb = self.trader.get_live_book_rest(d.token_id)
                     if ws_mgr is not None:
                         ws_mgr.sync_from_rest_book(rb)
+                    attempts_map[slug] = attempts_map.get(slug, 0) + 1
                     live_ask_s = f"{rb.best_ask:.3f}" if (rb and rb.best_ask is not None) else "None"
                     fail_lbl = "fak_unfilled" if primary_use_fak else "fok_unfilled"
                     log(
@@ -536,6 +657,7 @@ class LiveBotEngine:
                 return False
 
         if not resp or not resp.get("success") or not resp.get("orderID"):
+            attempts_map[slug] = attempts_map.get(slug, 0) + 1
             rb = self.trader.get_live_book_rest(d.token_id)
             if ws_mgr is not None:
                 ws_mgr.sync_from_rest_book(rb)
@@ -633,6 +755,7 @@ class LiveBotEngine:
                     return False
 
             if not cur_po or not cur_po.success:
+                attempts_map[slug] = attempts_map.get(slug, 0) + 1
                 self.set_pending_order(None)
                 rb = self.trader.get_live_book_rest(d.token_id)
                 self.market_ws.sync_from_rest_book(rb)
@@ -717,6 +840,7 @@ class LiveBotEngine:
             entry_model_prob=d.model_prob,
             entry_meta_prob=d.meta_prob,
             entry_fee_est_usdc=fee_est,
+            entry_extra=dict(d.extra or {}),
         )
 
     def place_exit(self, pos: LivePosition, exit_bid: float, tick: float, reason: str, book: Optional[LiveBook] = None) -> bool:
@@ -761,6 +885,7 @@ class LiveBotEngine:
                 reason=reason,
                 net_pnl=net_pnl,
                 cum_today=cum_today,
+                strategy=pos.entry_strategy,
             )
             return True
 
@@ -802,6 +927,7 @@ class LiveBotEngine:
                 mode=self._mode_label(),
                 title=f"EXIT FAILED ({pos.market_slug})",
                 detail=f"Side: {pos.side.upper()} | Reason: {reason} | Target Bid: {exit_bid:.3f}",
+                strategy=pos.entry_strategy,
             )
             return False
 
@@ -826,6 +952,7 @@ class LiveBotEngine:
             reason=reason,
             net_pnl=net_pnl,
             cum_today=cum_today,
+            strategy=pos.entry_strategy,
         )
         return True
 
@@ -847,31 +974,46 @@ class LiveBotEngine:
 
     def handle_resolved_position(self, pos: LivePosition) -> None:
         """
-        Resolve settled positions using:
-        1. Polymarket Data API v2 `/v2/positions?status=CLOSED` (`realized_pnl`) when live
-        2. Gamma market `winningOutcome`
-        3. 60-second BTC settlement TWAP (`btc.twap_60s >= pos.target_price`) fallback
-        And ALWAYS write a complete `RESOLVED` row to `live_trades.csv`!
+        Resolve settled positions safely after Chainlink/UMA grace window:
+        1. Official Gamma market `winningOutcome` (with short retry if still finalizing)
+        2. Exact 60-second BTC settlement TWAP (`btc.twap_60s >= pos.target_price`) fallback
+        3. Polymarket Data API v2 `/v2/positions?status=CLOSED` (`realized_pnl`) ONLY when its sign
+           agrees with binary payout (never accepting pre-redemption `-initialValue` on a WIN!)
+        4. Persistent `pending_redeems` queue so delayed CTF redemptions complete across rollovers.
         """
         raw_mkt = self.gamma.get_market_by_slug(pos.market_slug)
         parsed = parse_gamma_btc_market(raw_mkt) if raw_mkt else None
         winning = parsed["winning"] if (parsed and parsed.get("winning") in {"yes", "no"}) else ""
 
         end_dt = parse_iso(pos.market_end_iso)
+        if not Config.DRY_RUN and winning not in {"yes", "no"}:
+            secs_past_end = (utc_now() - end_dt).total_seconds()
+            if secs_past_end < 25.0:
+                for _ in range(2):
+                    time.sleep(2.0)
+                    raw_mkt = self.gamma.get_market_by_slug(pos.market_slug)
+                    parsed = parse_gamma_btc_market(raw_mkt) if raw_mkt else None
+                    winning = parsed["winning"] if (parsed and parsed.get("winning") in {"yes", "no"}) else ""
+                    if winning in {"yes", "no"}:
+                        break
+
         btc_snap = self.btc_client.get_market_btc_snapshot(
-            {"start_time": end_dt - timedelta(seconds=300), "end_time": end_dt, "target_price": pos.target_price}
+            {"start_time": end_dt - timedelta(seconds=300), "end_time": end_dt, "target_price": pos.target_price},
+            prefer_open_twap=self._uses_quant_twap(pos.entry_strategy),
         )
+        target_px = pos.target_price if pos.target_price is not None else btc_snap.target_price
         settle_btc = btc_snap.twap_60s if btc_snap.twap_60s is not None else btc_snap.spot_price
         pnl_src = "gamma_winner"
 
-        if winning not in {"yes", "no"} and settle_btc is not None and pos.target_price is not None:
-            winning = "yes" if settle_btc >= pos.target_price else "no"
+        if winning not in {"yes", "no"} and settle_btc is not None and target_px is not None:
+            winning = "yes" if settle_btc >= target_px else "no"
             pnl_src = "twap_60s_inference"
 
         redeem_ok = False
         api_pnl: Optional[float] = None
         if not Config.DRY_RUN:
-            redeem_ok = self.redeem_mgr.try_redeem(pos.condition_id, pos.market_slug)
+            if winning == pos.side or winning not in {"yes", "no"}:
+                redeem_ok = self.redeem_mgr.try_redeem(pos.condition_id, pos.market_slug)
             addr = self.trader.data_api_user_address
             if addr:
                 api_pnl = self.data_api.fetch_closed_realized_pnl(addr, pos.condition_id, pos.token_id)
@@ -884,16 +1026,19 @@ class LiveBotEngine:
             self.trader.invalidate_balance_cache()
             if won and not redeem_ok:
                 self._unredeemed_win_until_ts = time.time() + 300.0
+                self.enqueue_pending_redeem(pos.condition_id, pos.market_slug)
             elif redeem_ok:
                 self._unredeemed_win_until_ts = 0.0
 
-        if api_pnl is not None:
+        # Guard against unredeemed Data API rows reporting `-initialValue` on a winning contract
+        if api_pnl is not None and ((won and api_pnl > 0.0) or ((not won) and api_pnl <= 0.0)):
             net_pnl = api_pnl
             pnl_src = "data_api_v2_closed_pnl"
         else:
             fee_drag = pos.entry_fee_est_usdc if Config.DRY_RUN else 0.0
             net_pnl = payout_usdc - pos.filled_usdc - fee_drag
 
+        extra_sfx = f"|{json.dumps(pos.entry_extra, separators=(',', ':'))}" if pos.entry_extra else ""
         cum_today = self.record_pnl(net_pnl)
         self._write_position_close_csv(
             "RESOLVED",
@@ -906,14 +1051,17 @@ class LiveBotEngine:
             cum_today,
             pos.entry_order_id or "",
             "settled_win" if won else "settled_loss",
-            f"{pnl_src}|redeem={redeem_ok}",
+            f"{pnl_src}|redeem={redeem_ok}{extra_sfx}",
             0.0,
             None,
             btc_snap,
         )
         self.add_traded_slug(pos.market_slug)
         self.set_position(None)
-        log(f"[{self._mode_label()}] RESOLVED {pos.market_slug} | side={pos.side.upper()} won={won} pnl={net_pnl:+.2f} USDC ({pnl_src})")
+        log(
+            f"[{self._mode_label()}] RESOLVED {pos.market_slug} | strat={pos.entry_strategy} "
+            f"side={pos.side.upper()} won={won} pnl={net_pnl:+.2f} USDC ({pnl_src})"
+        )
         with self._state_lock:
             cum_total = self.state.realized_pnl_total
         self.telegram.notify_resolved(
@@ -925,6 +1073,7 @@ class LiveBotEngine:
             cum_today=cum_today,
             cum_total=cum_total,
             redeemed=redeem_ok,
+            strategy=pos.entry_strategy,
         )
 
     def _write_decision_csv(
@@ -1064,7 +1213,7 @@ class LiveBotEngine:
 
         stake_desc = (
             f"Quarter-Kelly (cap ${Config.QUANT_MAX_STAKE_USDC:.2f})"
-            if (self.strategy.name in {"quant", "bb_adx"} and Config.QUANT_USE_KELLY_SIZING)
+            if (self._uses_quant_twap(self.strategy.name) and Config.QUANT_USE_KELLY_SIZING)
             else f"${Config.STAKE_USDC:.2f} fixed"
         )
         startup_extra: Optional[str] = None
@@ -1106,13 +1255,17 @@ class LiveBotEngine:
                     time.sleep(Config.POLL_SECONDS)
                     continue
 
+                self.drain_pending_redeems()
                 self.redeem_mgr.maybe_sweep()
                 pos = self.get_position()
 
                 if pos is not None:
                     end_dt = parse_iso(pos.market_end_iso)
                     secs_left = (end_dt - utc_now()).total_seconds()
-                    if secs_left <= -4.0:
+                    if 0.0 <= secs_left <= 65.0:
+                        self.btc_client.touch_hot_window(12.0)
+                    grace_sec = max(4.0, float(getattr(Config, "RESOLUTION_GRACE_SEC", 12.0)))
+                    if secs_left <= -grace_sec:
                         self.handle_resolved_position(pos)
                         continue
 
@@ -1165,8 +1318,14 @@ class LiveBotEngine:
 
                 with self._state_lock:
                     traded = set(self.state.traded_slugs)
+                max_mkt_attempts = int(getattr(Config, "ENTRY_MAX_ATTEMPTS_PER_MARKET", 1) or 0)
+                if max_mkt_attempts > 0:
+                    traded |= {s for s, cnt in self._order_attempts_by_slug.items() if cnt >= max_mkt_attempts}
+                if len(self._order_attempts_by_slug) > 200:
+                    for k in list(self._order_attempts_by_slug.keys())[:-100]:
+                        self._order_attempts_by_slug.pop(k, None)
 
-                use_quant_twap = self.strategy.name in {"quant", "bb_adx"}
+                use_quant_twap = self._uses_quant_twap(self.strategy.name)
                 candidates = [
                     m for m in sorted_mkts
                     if m["slug"] not in traded and self.strategy.in_entry_window((m["end_time"] - now_dt).total_seconds())
@@ -1294,5 +1453,6 @@ class LiveBotEngine:
                 mode=self._mode_label(),
                 pnl_today=pnl_today,
                 pnl_total=pnl_total,
+                strategy=self._strategy_key(),
             )
             self.telegram.stop()

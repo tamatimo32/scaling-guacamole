@@ -27,8 +27,9 @@ Polymarket_BTC_Bot/
 │   │   ├── quant_math.py      # Logit/Sigmoid, TWAP-aware N(d2), Bayesian Log-Odds, LAS, Nov-2026 Fees, Brier-Kelly, DSR
 │   │   ├── custom_indicators.py # Causal Wilder DMI (ADX/+DI/-DI), Bollinger Bands & contrarian OFI filter
 │   │   ├── classic_late_entry.py# Classic end-of-market leading-side strategy (legacy clutter removed)
-│   │   ├── quant_pdf_strategy.py# Quantitative TWAP-N(d2) + Contrarian OFI + Brier-Kelly strategy
-│   │   └── bb_adx_strategy.py   # Multi-TF (15s/1m/5m) Bollinger Band + Wilder ADX/+DI/-DI + TWAP strategy
+│   │   ├── quant_pdf_strategy.py# Study 1: Quantitative TWAP-N(d2) + Contrarian OFI + Brier-Kelly strategy
+│   │   ├── bb_adx_strategy.py   # Study 2: Multi-TF (15s/1m/5m) Bollinger Band + Wilder ADX/+DI/-DI + TWAP strategy
+│   │   └── meta_ens_strategy.py # Study 3 (S5): Causal Regime-Gated Multi-Strategy Ensemble (Default)
 │   ├── data_pipeline/         # Historical CSV builder & live WebSocket L2 book recorder
 │   ├── analytics/             # Leak-free 1s replay engine, Brier calibration & HTML dashboard
 │   └── execution/             # Hardened single-process live/dry-run engine
@@ -59,20 +60,25 @@ All commands below assume your working directory is `Polymarket_BTC_Bot/`.
 
 ### A. Live & Dry-Run Trading Bot (`run_live_bot.py`)
 
+Set `ACTIVE_STRATEGY=meta_ens` (or `bb_adx`, `quant`, `classic`) and `DRY_RUN=true` / `false` directly in `.env`, or override on the command line:
+
 | Goal | Command |
 | :--- | :--- |
-| **1. Connectivity & API Health Check** | `run_live_bot.py --diagnose` |
-| **2. Safe Dry-Run (Classic End-of-Market Strategy)** | `run_live_bot.py --dry-run --strategy classic` |
-| **3. Safe Dry-Run (Pure-Math Quant Strategy)** | `run_live_bot.py --dry-run --strategy quant` |
-| **3b. Safe Dry-Run (Multi-TF BB + Wilder ADX/DI Strategy)** | `run_live_bot.py --dry-run --strategy bb_adx` |
-| **4. Real-Money LIVE Trading (Classic Baseline)** | `run_live_bot.py --live --strategy classic --stake 10` |
-| **5. Real-Money LIVE Trading (Once Quant Strategy Is Proven)** | `run_live_bot.py --live --strategy quant` |
-| **6. Customise Entry Window / Stop-Loss on the Fly** | `run_live_bot.py --dry-run --entry-min-sec 25 --entry-max-sec 55 --stop-loss-pct 25` |
-| **7. Inspect Saved Runtime State / PnL** | `run_live_bot.py --status` |
-| **8. Clear Safety Halt After Reviewing Logs** | `run_live_bot.py --reset-halt` |
+| **1. Run Active `.env` Strategy (`DRY_RUN` + `ACTIVE_STRATEGY`)** | `run_live_bot.py` |
+| **2. Safe Dry-Run — Study 3 `meta_ens` Regime Ensemble (Recommended)** | `run_live_bot.py --dry-run --strategy meta_ens` |
+| **3. Safe Dry-Run — Study 2 `bb_adx` Multi-TF BB + Wilder ADX/DI** | `run_live_bot.py --dry-run --strategy bb_adx` |
+| **4. Safe Dry-Run — Study 1 `quant` / `classic`** | `run_live_bot.py --dry-run --strategy quant` |
+| **5. Real-Money LIVE Trading (`meta_ens` or `bb_adx`)** | `run_live_bot.py --live --strategy meta_ens` |
+| **6. Connectivity & API Health Check** | `run_live_bot.py --diagnose` |
+| **7. Inspect Saved Runtime State / PnL (per Mode + Strategy)** | `run_live_bot.py --status` *(or `--live --strategy bb_adx --status`)* |
+| **8. Clear Safety Halt After Reviewing Logs** | `run_live_bot.py --reset-halt` *(or `--live --strategy bb_adx --reset-halt`)* |
 | **9. Test Telegram `.env` Bot Token & Chat ID** | `run_live_bot.py --test-telegram` |
 
-* **Output CSV:** Every entry, exit, failure, and market settlement is logged to `data/live_trades.csv` with 34 analytical columns (`secs_to_close`, `bid`, `ask`, `spread`, `bid_size`, `ask_size`, `micro_price`, `ofi`, `btc_spot`, `btc_twap_60s`, `btc_target`, `rv_per_sqrt_sec`, `model_prob`, `meta_prob`, `net_edge`, `est_fee_usdc`, `pnl_usdc`, `cum_pnl_today_usdc`, etc.).
+* **Per-Mode & Per-Strategy File Isolation:** Every `(mode, strategy)` pair writes to its own dedicated files so Dry-Run vs. Live and `meta_ens` vs. `bb_adx` never overwrite or contaminate each other:
+  * `data/{dry_run|real_live}_{strategy}_state.json`
+  * `data/{dry_run|real_live}_{strategy}_trades.csv` *(34 analytical columns + JSON regime/branch diagnostics in `reason_or_note`)*
+  * `data/{dry_run|real_live}_{strategy}_audit.jsonl`
+  * `data/{dry_run|real_live}_{strategy}_console.log`
 
 ---
 
@@ -98,13 +104,13 @@ All commands below assume your working directory is `Polymarket_BTC_Bot/`.
 
 | Goal | Command |
 | :--- | :--- |
-| **1. Compare `classic`, `quant`, and `bb_adx` Side-by-Side (Live-CLOB Lag Aligned)** | `evaluate_strategy.py --strategy compare` |
-| **2. Evaluate Multi-TF BB + Wilder ADX/DI Strategy** | `evaluate_strategy.py --strategy bb_adx --obs-lag-sec 4 --fill-lag-sec 5 --trials 10` |
-| **3. Evaluate Pure-Math Quant Strategy** | `evaluate_strategy.py --strategy quant --min-net-edge 0.03 --trials 10` |
+| **1. Compare `classic`, `quant`, `bb_adx`, and `meta_ens` Side-by-Side** | `evaluate_strategy.py --strategy compare` |
+| **2. Evaluate Study 3 `meta_ens` Regime-Gated Ensemble** | `evaluate_strategy.py --strategy meta_ens --obs-lag-sec 4 --fill-lag-sec 5 --trials 120` |
+| **3. Evaluate Study 2 `bb_adx` Multi-TF BB + Wilder ADX/DI Strategy** | `evaluate_strategy.py --strategy bb_adx --obs-lag-sec 4 --fill-lag-sec 5 --trials 10` |
 
-* **Outputs:**
-  * `data/evaluation_trades_classic.csv` & `data/evaluation_trades_quant.csv`
-  * `data/evaluation_report.html` (open directly in your browser from PyCharm to view Brier calibration, Zone A `[95–60s]` vs. Zone B `[55–25s]` TWAP lock-in performance, 1x vs. 2x cost stress P&L, out-of-sample walk-forward P&L, $t$-stat, and Deflated Sharpe Ratio).
+* **Per-Strategy Evaluation Outputs:**
+  * `data/evaluation_trades_{classic|quant|bb_adx|meta_ens}.csv`
+  * `data/evaluation_report_{classic|quant|bb_adx|meta_ens}.html` (open directly in your browser to view Brier calibration, Zone A `[95–60s]` vs. Zone B `[55–25s]` TWAP lock-in performance, 1x vs. 2x cost stress P&L, out-of-sample walk-forward P&L, $t$-stat, and Deflated Sharpe Ratio).
 
 ---
 

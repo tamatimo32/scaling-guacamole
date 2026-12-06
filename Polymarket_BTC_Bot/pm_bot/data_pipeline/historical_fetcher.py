@@ -127,6 +127,9 @@ def build_synced_1s_panel(
         sub["btc_twap_60s"] = btc_re["twap_60s"].to_numpy()
         sub["rv_60s_per_sqrt_sec"] = btc_re["rv_60s_per_sqrt_sec"].to_numpy()
         sub["rv_300s_per_sqrt_sec"] = btc_re["rv_300s_per_sqrt_sec"].to_numpy()
+        for opt_col in ("rbv_300s_per_sqrt_sec", "lm_jump_15s", "lm_jump_60s", "btc_tfi_30s", "vol_z_1m"):
+            if opt_col in btc_re.columns:
+                sub[opt_col] = btc_re[opt_col].to_numpy()
 
         # Inside the final 60s (`ts >= end_ts - 60`), compute the exact partial settlement TWAP locked in so far
         in_settle = sub["ts_utc_sec"] >= (end_ts - 60)
@@ -214,7 +217,7 @@ def run_historical_download(
             f"No closed BTC 5m markets returned by Gamma API between {s_dt.isoformat()} and {e_dt.isoformat()}."
         )
 
-    min_start = min(m["start_time"] for m in markets) - timedelta(seconds=360)
+    min_start = min(m["start_time"] for m in markets) - timedelta(seconds=6300)
     max_end = max(m["end_time"] for m in markets) + timedelta(seconds=60)
     log(
         f"[2/4] Downloading free 1-second BTC klines ({btc_client.symbol}) "

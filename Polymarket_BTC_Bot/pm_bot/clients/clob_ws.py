@@ -107,6 +107,7 @@ class MarketWsClient:
         self.last_stale_action_ts: float = 0.0
         self.last_reconnect_ts: float = 0.0
         self.stale_resubscribe_count: int = 0
+        self._clock_offset_sec: Optional[float] = None
         self.on_book_callback = on_book_callback
 
     def start(self) -> None:
@@ -175,7 +176,7 @@ class MarketWsClient:
                 audit("market_ws_subscribe_error", token_ids=missing, error=str(e))
                 return False
 
-    def prune_stale_tokens(self, keep_token_ids: set[str], max_cached_tokens: int = 16) -> None:
+    def prune_stale_tokens(self, keep_token_ids: set[str], max_cached_tokens: int = 6) -> None:
         """Bound memory, unsubscribe expired tokens on the live WS, and keep reconnect payloads compact."""
         with self.ws_lock:
             if len(self.subscribed_token_ids) <= max_cached_tokens:
@@ -243,6 +244,7 @@ class MarketWsClient:
                 self.last_msg_ts = time.time()
                 self.last_book_ts = 0.0
                 self.stale_resubscribe_count = 0
+                self._clock_offset_sec = None
                 audit("market_ws_connected", token_ids=payload["assets_ids"])
 
                 while not self.stop_event.is_set():
@@ -370,117 +372,140 @@ class MarketWsClient:
     ) -> None:
         tid = str(token_id)
         snap: Optional[LiveBook] = None
+        trigger_lag_reconnect: str = ""
         has_bid_key = (best_bid is not None) if bid_present is None else bid_present
         has_ask_key = (best_ask is not None) if ask_present is None else ask_present
+        has_quote_update = has_bid_key or has_ask_key or (event_type == "book")
         with self.ws_lock:
-            book = self.books.get(tid)
-            if book is None:
-                book = LiveBook(token_id=tid)
-                self.books[tid] = book
+            now_wall = time.time()
+            if has_quote_update:
+                ev_sec = normalize_epoch_sec(event_ts)
+                excess_lag = 0.0
+                if ev_sec > 0.0 and abs(now_wall - ev_sec) <= 300.0:
+                    raw_diff = now_wall - ev_sec
+                    if self._clock_offset_sec is None or raw_diff < self._clock_offset_sec:
+                        self._clock_offset_sec = raw_diff
+                    else:
+                        self._clock_offset_sec = 0.995 * self._clock_offset_sec + 0.005 * raw_diff
+                    excess_lag = max(0.0, raw_diff - self._clock_offset_sec)
+                max_excess = float(getattr(Config, "WS_MAX_EXCESS_EVENT_LAG_SEC", 1.0))
+                if excess_lag > max_excess:
+                    # Drop buffered/stalled server quote so it never overwrites a fresher book,
+                    # and trigger a fresh WS handshake outside `ws_lock`!
+                    existing = self.books.get(tid)
+                    if existing is not None and existing.source_event != "rest_fallback":
+                        existing.last_update_ts = min(existing.last_update_ts, now_wall - excess_lag)
+                    trigger_lag_reconnect = f"ws_server_lag:{excess_lag:.2f}s"
 
-            if event_type == "book":
-                # Full L2 snapshot: empty side genuinely means None (do not carry over stale quote)
-                parsed_bid = sf(best_bid)
-                parsed_ask = sf(best_ask)
-                new_bid = parsed_bid if (parsed_bid is not None and parsed_bid > 0.0) else None
-                new_ask = parsed_ask if (parsed_ask is not None and parsed_ask > 0.0) else None
-                new_bid_sz = best_bid_size if new_bid is not None else None
-                new_ask_sz = best_ask_size if new_ask is not None else None
-            else:
-                parsed_bid = sf(best_bid)
-                parsed_ask = sf(best_ask)
-                if has_bid_key:
+            if not trigger_lag_reconnect:
+                book = self.books.get(tid)
+                if book is None:
+                    book = LiveBook(token_id=tid)
+                    self.books[tid] = book
+
+                if event_type == "book":
+                    # Full L2 snapshot: empty side genuinely means None (do not carry over stale quote)
+                    parsed_bid = sf(best_bid)
+                    parsed_ask = sf(best_ask)
                     new_bid = parsed_bid if (parsed_bid is not None and parsed_bid > 0.0) else None
-                else:
-                    new_bid = book.best_bid
-                if has_ask_key:
                     new_ask = parsed_ask if (parsed_ask is not None and parsed_ask > 0.0) else None
+                    new_bid_sz = best_bid_size if new_bid is not None else None
+                    new_ask_sz = best_ask_size if new_ask is not None else None
                 else:
-                    new_ask = book.best_ask
+                    parsed_bid = sf(best_bid)
+                    parsed_ask = sf(best_ask)
+                    if has_bid_key:
+                        new_bid = parsed_bid if (parsed_bid is not None and parsed_bid > 0.0) else None
+                    else:
+                        new_bid = book.best_bid
+                    if has_ask_key:
+                        new_ask = parsed_ask if (parsed_ask is not None and parsed_ask > 0.0) else None
+                    else:
+                        new_ask = book.best_ask
 
-                # Crossed-book invalidation on one-sided deltas:
-                # if a fresh bid swept at/above the cached ask, the old ask was lifted and is no longer resting!
-                if has_bid_key and not has_ask_key and new_bid is not None and new_ask is not None and new_bid >= new_ask - 1e-9:
-                    new_ask = None
-                elif has_ask_key and not has_bid_key and new_ask is not None and new_bid is not None and new_ask <= new_bid + 1e-9:
-                    new_bid = None
-                elif new_bid is not None and new_ask is not None and new_ask < new_bid - 1e-9:
-                    # Both present yet crossed -> invalidate stale side
-                    new_bid = None
-                    new_ask = None
+                    # Crossed-book invalidation on one-sided deltas:
+                    # if a fresh bid swept at/above the cached ask, the old ask was lifted and is no longer resting!
+                    if has_bid_key and not has_ask_key and new_bid is not None and new_ask is not None and new_bid >= new_ask - 1e-9:
+                        new_ask = None
+                    elif has_ask_key and not has_bid_key and new_ask is not None and new_bid is not None and new_ask <= new_bid + 1e-9:
+                        new_bid = None
+                    elif new_bid is not None and new_ask is not None and new_ask < new_bid - 1e-9:
+                        # Both present yet crossed -> invalidate stale side
+                        new_bid = None
+                        new_ask = None
 
-                # Only carry over top-of-book size across delta events when the quote stayed on the SAME price level;
-                # if best_bid/best_ask moved to a new price without explicit size, clear stale size from the old level.
-                if new_bid is None:
-                    new_bid_sz = None
-                elif best_bid_size is not None:
-                    new_bid_sz = best_bid_size
-                elif book.best_bid is not None and abs(new_bid - book.best_bid) < 1e-9:
-                    new_bid_sz = book.best_bid_size
-                else:
-                    new_bid_sz = None
+                    # Only carry over top-of-book size across delta events when the quote stayed on the SAME price level;
+                    # if best_bid/best_ask moved to a new price without explicit size, clear stale size from the old level.
+                    if new_bid is None:
+                        new_bid_sz = None
+                    elif best_bid_size is not None:
+                        new_bid_sz = best_bid_size
+                    elif book.best_bid is not None and abs(new_bid - book.best_bid) < 1e-9:
+                        new_bid_sz = book.best_bid_size
+                    else:
+                        new_bid_sz = None
 
-                if new_ask is None:
-                    new_ask_sz = None
-                elif best_ask_size is not None:
-                    new_ask_sz = best_ask_size
-                elif book.best_ask is not None and abs(new_ask - book.best_ask) < 1e-9:
-                    new_ask_sz = book.best_ask_size
-                else:
-                    new_ask_sz = None
+                    if new_ask is None:
+                        new_ask_sz = None
+                    elif best_ask_size is not None:
+                        new_ask_sz = best_ask_size
+                    elif book.best_ask is not None and abs(new_ask - book.best_ask) < 1e-9:
+                        new_ask_sz = book.best_ask_size
+                    else:
+                        new_ask_sz = None
 
-            # Cont, Stoikov & Talreja Level-1 Order Flow Imbalance (OFI) step with decay
-            ofi_delta = 0.0
-            if book.prev_bid is not None and new_bid is not None and new_bid_sz is not None and book.prev_bid_size is not None:
-                if new_bid > book.prev_bid:
-                    ofi_delta += new_bid_sz
-                elif new_bid == book.prev_bid:
-                    ofi_delta += new_bid_sz - book.prev_bid_size
-                else:
-                    ofi_delta -= book.prev_bid_size
-            if book.prev_ask is not None and new_ask is not None and new_ask_sz is not None and book.prev_ask_size is not None:
-                if new_ask < book.prev_ask:
-                    ofi_delta -= new_ask_sz
-                elif new_ask == book.prev_ask:
-                    ofi_delta -= (new_ask_sz - book.prev_ask_size)
-                else:
-                    ofi_delta += book.prev_ask_size
+                # Cont, Stoikov & Talreja Level-1 Order Flow Imbalance (OFI) step with decay
+                ofi_delta = 0.0
+                if book.prev_bid is not None and new_bid is not None and new_bid_sz is not None and book.prev_bid_size is not None:
+                    if new_bid > book.prev_bid:
+                        ofi_delta += new_bid_sz
+                    elif new_bid == book.prev_bid:
+                        ofi_delta += new_bid_sz - book.prev_bid_size
+                    else:
+                        ofi_delta -= book.prev_bid_size
+                if book.prev_ask is not None and new_ask is not None and new_ask_sz is not None and book.prev_ask_size is not None:
+                    if new_ask < book.prev_ask:
+                        ofi_delta -= new_ask_sz
+                    elif new_ask == book.prev_ask:
+                        ofi_delta -= (new_ask_sz - book.prev_ask_size)
+                    else:
+                        ofi_delta += book.prev_ask_size
 
-            book.ofi_accum = 0.90 * book.ofi_accum + ofi_delta
-            book.prev_bid = new_bid
-            book.prev_ask = new_ask
-            book.prev_bid_size = new_bid_sz
-            book.prev_ask_size = new_ask_sz
+                book.ofi_accum = 0.90 * book.ofi_accum + ofi_delta
+                book.prev_bid = new_bid
+                book.prev_ask = new_ask
+                book.prev_bid_size = new_bid_sz
+                book.prev_ask_size = new_ask_sz
 
-            book.best_bid = new_bid
-            book.best_ask = new_ask
-            book.best_bid_size = new_bid_sz
-            book.best_ask_size = new_ask_sz
-            book.tick_size = sf(tick_size, book.tick_size) or 0.01
-            # Do not mark an uninitialized book fresh on metadata-only events (`tick_size_change`),
-            # otherwise `fetch_market_books` would skip the REST snapshot fallback.
-            # Stamp local receipt `time.time()` so Windows/NTP clock skew never distorts book age checks.
-            has_quote_update = has_bid_key or has_ask_key or (event_type == "book")
-            if has_quote_update or (book.best_bid is not None and book.best_ask is not None):
-                now_wall = time.time()
-                _ = event_ts  # retained in signature for audit/backwards-compat
-                book.last_update_ts = now_wall
-            book.source_event = event_type
-            self.last_book_ts = time.time()
-            self.stale_resubscribe_count = 0
+                book.best_bid = new_bid
+                book.best_ask = new_ask
+                book.best_bid_size = new_bid_sz
+                book.best_ask_size = new_ask_sz
+                book.tick_size = sf(tick_size, book.tick_size) or 0.01
+                # Only mark the book fresh when an actual quote update arrived (`book`, `price_change`, `best_bid_ask`);
+                # metadata-only frames (`tick_size_change`) must never refresh `last_update_ts` or disguise `rest_fallback`.
+                if has_quote_update:
+                    book.last_update_ts = now_wall
+                    book.source_event = event_type
+                    self.last_book_ts = now_wall
+                    self.stale_resubscribe_count = 0
 
-            if self.on_book_callback is not None:
-                snap = LiveBook(
-                    token_id=book.token_id,
-                    best_bid=book.best_bid,
-                    best_ask=book.best_ask,
-                    best_bid_size=book.best_bid_size,
-                    best_ask_size=book.best_ask_size,
-                    tick_size=book.tick_size,
-                    last_update_ts=book.last_update_ts,
-                    source_event=book.source_event,
-                    ofi_accum=book.ofi_accum,
-                )
+                if self.on_book_callback is not None:
+                    snap = LiveBook(
+                        token_id=book.token_id,
+                        best_bid=book.best_bid,
+                        best_ask=book.best_ask,
+                        best_bid_size=book.best_bid_size,
+                        best_ask_size=book.best_ask_size,
+                        tick_size=book.tick_size,
+                        last_update_ts=book.last_update_ts,
+                        source_event=book.source_event,
+                        ofi_accum=book.ofi_accum,
+                    )
+
+        if trigger_lag_reconnect:
+            self.force_reconnect(reason=trigger_lag_reconnect)
+            return
 
         if snap is not None and self.on_book_callback is not None:
             try:

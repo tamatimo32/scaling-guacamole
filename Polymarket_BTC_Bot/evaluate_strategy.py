@@ -4,10 +4,12 @@ Executable #3 — Offline Quantitative Strategy, Calibration & Fairness Evaluato
 
 Reads the CSVs created by `fetch_historical_data.py` and runs:
 1. Comparative Probability Calibration (Model TWAP-N(d2)+OFI Brier & Log Score vs. Polymarket Crowd)
-2. Leak-free 1-second replay of `classic`, `quant`, or `compare` (side-by-side)
+2. Leak-free 1-second replay of `meta_ens`, `bb_adx`, `quant`, `classic`, or `compare` (all four side-by-side)
 3. 1x Cost and 2x Stress-Cost Net P&L, Purged Walk-Forward Out-of-Sample check,
    effective t-statistic, and Deflated Sharpe Ratio (DSR)
-4. Saves `data/evaluation_trades.csv` and `data/evaluation_report.html`.
+4. Saves per-strategy differentiated outputs:
+   - `data/evaluation_trades_{strategy}.csv`
+   - `data/evaluation_report_{strategy}.html`
 """
 from __future__ import annotations
 
@@ -25,16 +27,16 @@ from pm_bot.analytics.evaluator import (
     simulate_strategy_on_panel,
     write_html_evaluation_report,
 )
-from pm_bot.config import Config
+from pm_bot.config import VALID_STRATEGIES, Config
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Evaluate & verify Polymarket BTC 5m strategies on historical CSVs")
     p.add_argument(
         "--strategy",
-        choices=["classic", "quant", "bb_adx", "compare"],
+        choices=[*VALID_STRATEGIES, "compare"],
         default="compare",
-        help="Strategy to evaluate (`classic`, `quant`, `bb_adx`, or `compare` for side-by-side)",
+        help="Strategy to evaluate (`meta_ens`, `bb_adx`, `quant`, `classic`, or `compare` for all four side-by-side)",
     )
     p.add_argument(
         "--half-spread",
@@ -61,6 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of strategy/indicator variants tested (used to penalize Deflated Sharpe Ratio)",
     )
     p.add_argument("--panel-csv", type=str, default=None, help="Path to `synced_1s_panel.csv`")
+    p.add_argument("--out-csv", type=str, default=None, help="Optional custom output CSV path (single-strategy mode)")
+    p.add_argument("--out-html", type=str, default=None, help="Optional custom output HTML path (single-strategy mode)")
     p.add_argument("--entry-min-sec", type=float, default=None, help="Override ENTRY_WINDOW_MIN_SEC")
     p.add_argument("--entry-max-sec", type=float, default=None, help="Override ENTRY_WINDOW_MAX_SEC")
     p.add_argument("--min-net-edge", type=float, default=None, help="Override QUANT_MIN_NET_EDGE (e.g. 0.025)")
@@ -100,8 +104,8 @@ def main() -> int:
     panel_df = load_or_build_panel(panel_csv=args.panel_csv)
     print(f"Loaded synced 1s panel: {len(panel_df):,} rows across {panel_df['slug'].nunique()} BTC 5m markets.")
 
-    strategies = ["classic", "quant", "bb_adx"] if args.strategy == "compare" else [args.strategy]
-    last_trades, last_metrics = None, None
+    strategies = ["classic", "quant", "bb_adx", "meta_ens"] if args.strategy == "compare" else [args.strategy]
+    last_metrics = None
 
     for strat in strategies:
         trades_df, metrics = simulate_strategy_on_panel(
@@ -113,18 +117,27 @@ def main() -> int:
             fill_lag_sec=args.fill_lag_sec,
         )
         _print_summary(f"Strategy: {strat}", metrics)
-        out_csv = Path(Config.EVAL_TRADES_CSV).with_name(f"evaluation_trades_{strat}.csv")
+
+        if args.out_csv and len(strategies) == 1:
+            out_csv = Path(args.out_csv)
+        else:
+            out_csv = Path(Config.EVAL_TRADES_CSV).with_name(f"evaluation_trades_{strat}.csv")
+        out_csv.parent.mkdir(parents=True, exist_ok=True)
         trades_df.to_csv(out_csv, index=False)
+
+        if args.out_html and len(strategies) == 1:
+            out_html_path = str(Path(args.out_html))
+        else:
+            out_html_path = str(Path(Config.EVAL_REPORT_HTML).with_name(f"evaluation_report_{strat}.html"))
+        html_path = write_html_evaluation_report(trades_df, metrics, output_path=out_html_path)
+
         print(f"  Saved trade log              -> {out_csv}")
-        last_trades, last_metrics = trades_df, metrics
+        print(f"  Saved HTML dashboard         -> {html_path}")
+        last_metrics = metrics
 
     if last_metrics and last_metrics.get("calibration"):
         print("\n=== Probability Calibration Benchmark (TWAP-N(d2)+OFI vs. Polymarket Crowd) ===")
         print(json.dumps(last_metrics["calibration"], indent=2))
-
-    if last_trades is not None and last_metrics is not None:
-        html_path = write_html_evaluation_report(last_trades, last_metrics)
-        print(f"\nSaved HTML evaluation dashboard -> {html_path}")
 
     return 0
 

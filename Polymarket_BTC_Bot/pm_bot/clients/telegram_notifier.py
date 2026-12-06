@@ -176,10 +176,12 @@ class TelegramNotifier:
         reason: str,
         net_pnl: float,
         cum_today: float,
+        strategy: Optional[str] = None,
     ) -> None:
         icon = "✅" if net_pnl >= 0 else "⚠️"
+        tag = f"{mode} · {strategy}" if strategy else mode
         self.notify(
-            f"{icon} [{mode}] EXIT {side.upper()} ({reason})\n"
+            f"{icon} [{tag}] EXIT {side.upper()} ({reason})\n"
             f"Market: {slug}\n"
             f"Exit Price: ${exit_px:.3f}\n"
             f"Trade PnL: {net_pnl:+.2f} USDC | Today: {cum_today:+.2f} USDC"
@@ -196,22 +198,40 @@ class TelegramNotifier:
         cum_today: float,
         cum_total: float,
         redeemed: bool = False,
+        strategy: Optional[str] = None,
     ) -> None:
         icon = "🏆" if won else "❌"
         outcome_lbl = "WIN" if won else "LOSS"
-        redeem_str = f" | Auto-Redeemed: {'Yes' if redeemed else 'No'}" if mode == "LIVE" else ""
+        tag = f"{mode} · {strategy}" if strategy else mode
+        redeem_str = f" | Auto-Redeemed: {'Yes' if redeemed else 'Queued'}" if (mode == "LIVE" and won) else ""
         self.notify(
-            f"{icon} [{mode}] SETTLED {outcome_lbl} ({side.upper()})\n"
+            f"{icon} [{tag}] SETTLED {outcome_lbl} ({side.upper()})\n"
             f"Market: {slug}\n"
             f"PnL: {net_pnl:+.2f} USDC\n"
             f"Today: {cum_today:+.2f} USDC | Total: {cum_total:+.2f} USDC{redeem_str}"
         )
 
-    def notify_alert(self, *, mode: str, title: str, detail: str) -> None:
-        self.notify(f"🚨 [{mode}] {title}\n{detail}")
+    def notify_alert(
+        self,
+        *,
+        mode: str,
+        title: str,
+        detail: str,
+        strategy: Optional[str] = None,
+    ) -> None:
+        tag = f"{mode} · {strategy}" if strategy else mode
+        self.notify(f"🚨 [{tag}] {title}\n{detail}")
 
-    def notify_shutdown(self, *, mode: str, pnl_today: float, pnl_total: float) -> None:
+    def notify_shutdown(
+        self,
+        *,
+        mode: str,
+        pnl_today: float,
+        pnl_total: float,
+        strategy: Optional[str] = None,
+    ) -> None:
+        tag = f"{mode} · {strategy}" if strategy else mode
         self.notify(
-            f"🛑 [{mode}] Polymarket BTC Bot Stopped\n"
+            f"🛑 [{tag}] Polymarket BTC Bot Stopped\n"
             f"PnL Today: {pnl_today:+.2f} USDC | Total: {pnl_total:+.2f} USDC"
         )

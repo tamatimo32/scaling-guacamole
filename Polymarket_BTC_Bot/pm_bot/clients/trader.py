@@ -527,6 +527,8 @@ class Trader:
         Returns `(filled_ok, filled_shares, filled_usdc, avg_fill_price, note)`.
         """
         min_req_usdc = min(float(stake_usdc), max(0.0, float(min_fill_usdc)))
+        max_crash_drop = float(getattr(Config, "ENTRY_MAX_FAVORABLE_DROP", 0.03))
+        min_bid_ratio = float(getattr(Config, "ENTRY_MIN_BID_DEPTH_RATIO", 0.10))
         try:
             ob = self._fetch_order_book_raw(token_id)
             asks = getattr(ob, "asks", None) if ob is not None else None
@@ -545,6 +547,24 @@ class Trader:
                     last_update_ts=time.time(),
                     source_event="rest_fallback",
                 )
+                if cur_ba is not None and max_crash_drop > 0.0 and cur_ba < (fallback_ask - max_crash_drop - 1e-9):
+                    return (
+                        False,
+                        0.0,
+                        0.0,
+                        cur_ba,
+                        f"aborted_adverse_ask_crash (signal_ask={fallback_ask:.3f} -> live_ask={cur_ba:.3f})",
+                    )
+                if cur_bsz is not None and cur_asz is not None and cur_asz >= 100.0:
+                    bid_ratio = cur_bsz / max(1e-6, cur_bsz + cur_asz)
+                    if bid_ratio < min_bid_ratio:
+                        return (
+                            False,
+                            0.0,
+                            0.0,
+                            cur_ba or fallback_ask,
+                            f"aborted_l1_ask_wall (bid_ratio={bid_ratio:.1%}, bid_sz={cur_bsz:.1f}, ask_sz={cur_asz:.1f})",
+                        )
                 sh, spent, avg_px, avail_usdc = sweep_asks_for_usdc(asks, stake_usdc, worst_price)
                 if spent + 1e-6 >= stake_usdc and sh > 0.0:
                     return True, sh, spent, avg_px, f"simulated_l2_fill(vwap={avg_px:.4f})"
