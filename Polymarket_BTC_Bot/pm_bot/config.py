@@ -99,7 +99,10 @@ class Config:
     MAX_SPREAD_LATE_ENTRY: float = _env_float("MAX_SPREAD_LATE_ENTRY", 0.06)
     ENTRY_MIN_BEST_BID_SIZE_SHARES: float = _env_float("ENTRY_MIN_BEST_BID_SIZE_SHARES", 5.0)
     ENTRY_MAX_REST_FALLBACK_STREAK: int = _env_int("ENTRY_MAX_REST_FALLBACK_STREAK", 10)
+    ENTRY_USE_FAK: bool = _env_bool("ENTRY_USE_FAK", True)
+    ENTRY_MIN_FAK_DEPTH_USDC: float = _env_float("ENTRY_MIN_FAK_DEPTH_USDC", 2.0)
     ENTRY_FOK_THEN_FAK: bool = _env_bool("ENTRY_FOK_THEN_FAK", False)
+    CLOB_KEEPALIVE_INTERVAL_SEC: float = _env_float("CLOB_KEEPALIVE_INTERVAL_SEC", 20.0)
     EXIT_LADDER_MAX_SEC: float = _env_float("EXIT_LADDER_MAX_SEC", 1.40)
     EXIT_LADDER_TICK_STEPS: int = _env_int("EXIT_LADDER_TICK_STEPS", 1)
 

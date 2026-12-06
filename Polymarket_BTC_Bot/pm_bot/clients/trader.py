@@ -283,6 +283,10 @@ class Trader:
         self._balance_lock = threading.Lock()
         self._cached_balance_usdc: Optional[float] = None
         self._cached_balance_ts: float = 0.0
+        self._prewarm_lock = threading.Lock()
+        self._prewarmed_slugs: set[str] = set()
+        self._last_keepalive_ts: float = 0.0
+        self._keepalive_inflight: bool = False
 
         # Build optional Relayer / Builder API key object for unified `SecureClient`
         relayer_key, relayer_addr = resolve_relayer_api_key_creds(
@@ -384,6 +388,97 @@ class Trader:
             return addr
         return None
 
+    def prewarm_market(self, market: dict[str, Any]) -> bool:
+        """
+        Pre-warm CLOB market metadata (`tick_size`, `neg_risk`, `fee_info`, `condition_id`)
+        and the authenticated `secure_clob` keep-alive socket BEFORE the 50..95s entry window
+        so `place_market_order` fires 1 single instant `POST /order` without extra GET round-trips.
+        """
+        if not self.authenticated:
+            return False
+        slug = str(market.get("slug") or "")
+        if not slug:
+            return False
+        with self._prewarm_lock:
+            if slug in self._prewarmed_slugs:
+                return True
+
+        tokens = market.get("tokens") or {}
+        ytid = str((tokens.get("yes") or {}).get("token_id") or "")
+        ntid = str((tokens.get("no") or {}).get("token_id") or "")
+        cond_id = str(market.get("condition_id") or "")
+        if not ytid and not ntid:
+            return False
+
+        ok = False
+        try:
+            if _is_secure_unified_client(self.client):
+                ctx = getattr(self.client, "_ctx", None)
+                meta_cache = getattr(ctx, "order_metadata", None) if ctx is not None else None
+                if ctx is not None and meta_cache is not None:
+                    # Resolving 1 token loads `/clob-markets/{condition_id}` and caches BOTH outcome tokens
+                    seed_tid = ytid or ntid
+                    meta_cache.resolve_market(ctx, token_id=cast(Any, seed_tid))
+                    if self.builder_code:
+                        meta_cache.resolve_builder_taker_fee_rate(ctx, builder_code=cast(Any, self.builder_code))
+                    sec_clob = getattr(ctx, "secure_clob", None)
+                    if sec_clob is not None and hasattr(sec_clob, "get_json"):
+                        sec_clob.get_json("/ok")
+                    self._last_keepalive_ts = time.time()
+                    ok = True
+            else:
+                # Legacy py-clob-client metadata cache warm-up
+                for tid in (ytid, ntid):
+                    if not tid:
+                        continue
+                    for fn_name in ("get_tick_size", "get_neg_risk", "get_fee_rate_bps"):
+                        fn = getattr(self.client, fn_name, None)
+                        if callable(fn):
+                            fn(tid)
+                ok = True
+        except Exception as exc:
+            audit("market_prewarm_warning", market_slug=slug, condition_id=cond_id, error=str(exc))
+            return False
+
+        if ok:
+            with self._prewarm_lock:
+                if len(self._prewarmed_slugs) > 64:
+                    self._prewarmed_slugs.clear()
+                self._prewarmed_slugs.add(slug)
+        return ok
+
+    def keepalive_clob_async(self) -> None:
+        """
+        Keep the authenticated `secure_clob` TLS/HTTP2 socket warm in a non-blocking background
+        daemon thread (0ms main-loop cost) so idle NAT/Cloudflare timeouts never add handshake
+        latency right when an entry signal triggers.
+        """
+        if not self.authenticated:
+            return
+        interval = max(5.0, float(getattr(Config, "CLOB_KEEPALIVE_INTERVAL_SEC", 20.0)))
+        now = time.time()
+        with self._prewarm_lock:
+            if self._keepalive_inflight or (now - self._last_keepalive_ts) < interval:
+                return
+            self._keepalive_inflight = True
+            self._last_keepalive_ts = now
+
+        def _ping() -> None:
+            try:
+                ctx = getattr(self.client, "_ctx", None)
+                sec_clob = getattr(ctx, "secure_clob", None) if ctx is not None else None
+                if sec_clob is not None and hasattr(sec_clob, "get_json"):
+                    sec_clob.get_json("/ok")
+                elif hasattr(self.client, "get_ok"):
+                    self.client.get_ok()
+            except Exception:
+                pass
+            finally:
+                with self._prewarm_lock:
+                    self._keepalive_inflight = False
+
+        threading.Thread(target=_ping, name="clob-keepalive", daemon=True).start()
+
     def _fetch_order_book_raw(self, token_id: str) -> Any:
         tid = str(token_id)
         if _is_unified_client(self.client):
@@ -424,12 +519,14 @@ class Trader:
         fallback_ask: float,
         fallback_ask_size: Optional[float] = None,
         allow_fak: bool = False,
+        min_fill_usdc: float = 0.0,
     ) -> tuple[bool, float, float, float, str]:
         """
         Simulate a Polymarket FOK/FAK market buy against the live L2 REST order book
         across `[best_ask .. worst_price]`.
         Returns `(filled_ok, filled_shares, filled_usdc, avg_fill_price, note)`.
         """
+        min_req_usdc = min(float(stake_usdc), max(0.0, float(min_fill_usdc)))
         try:
             ob = self._fetch_order_book_raw(token_id)
             asks = getattr(ob, "asks", None) if ob is not None else None
@@ -451,15 +548,16 @@ class Trader:
                 sh, spent, avg_px, avail_usdc = sweep_asks_for_usdc(asks, stake_usdc, worst_price)
                 if spent + 1e-6 >= stake_usdc and sh > 0.0:
                     return True, sh, spent, avg_px, f"simulated_l2_fill(vwap={avg_px:.4f})"
-                if allow_fak and sh > 0.0:
+                if allow_fak and sh > 0.0 and spent + 1e-6 >= min_req_usdc:
                     return True, sh, spent, avg_px, f"simulated_l2_fak_partial(vwap={avg_px:.4f})"
                 ba_str = f"{cur_ba:.3f}" if cur_ba is not None else "None"
+                req_lbl = min_req_usdc if allow_fak else stake_usdc
                 return (
                     False,
                     0.0,
                     0.0,
                     fallback_ask,
-                    f"insufficient L2 ask depth <={worst_price:.3f} ({avail_usdc:.2f}/{stake_usdc:.2f} USDC; live_ask={ba_str})",
+                    f"insufficient L2 ask depth <={worst_price:.3f} ({avail_usdc:.2f}/{req_lbl:.2f} USDC; live_ask={ba_str})",
                 )
         except Exception:
             pass
@@ -476,7 +574,16 @@ class Trader:
                 f"insufficient top ask size ({avail:.2f}/{est_shares:.2f} shares)",
             )
         filled_sh = min(est_shares, avail) if allow_fak else est_shares
-        return True, filled_sh, filled_sh * fallback_ask, fallback_ask, "simulated_fill"
+        filled_usdc = filled_sh * fallback_ask
+        if allow_fak and filled_usdc + 1e-6 < min_req_usdc:
+            return (
+                False,
+                0.0,
+                0.0,
+                fallback_ask,
+                f"insufficient FAK ask depth ({filled_usdc:.2f}/{min_req_usdc:.2f} USDC)",
+            )
+        return True, filled_sh, filled_usdc, fallback_ask, "simulated_fill"
 
     def get_live_book_synthetic(self, token_id: str) -> Optional[LiveBook]:
         """DRY_RUN-only fallback from last trade price when an order book is empty."""
