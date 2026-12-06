@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
+from pathlib import Path
 from typing import Any, Optional
 import numpy as np
 import pandas as pd
+
+from pm_bot.config import Config
 
 
 @dataclass
@@ -153,6 +157,135 @@ def enrich_panel_with_multi_tf_indicators(panel_df: pd.DataFrame) -> pd.DataFram
     return out
 
 
+def enrich_panel_with_meta_ens_features(
+    panel_df: pd.DataFrame,
+    *,
+    btc_1s_df: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    """
+    Attach all causal Study 3 (`MetaEnsStrategy`) features onto a 1-second panel:
+      - Multi-TF Wilder DMI + BB (`tf15s_*`, `tf1m_*`, `tf5m_*`)
+      - 5s Lee-Mykland Realized Bipower Variation & Jump stats (`rbv_300s_per_sqrt_sec`, `lm_jump_15s`, `lm_jump_60s`)
+      - Completed 5m-bar 20-period Bollinger bandwidth (`b5m_bb_bw_bps`)
+      - Signed Binance spot 30s TFI (`btc_tfi_30s`) & 1m abnormal volume z-score (`vol_z_1m`)
+        when 1s BTC volume/taker-buy columns are available (in `panel_df`, `btc_1s_df`, or `HIST_BTC_1S_CSV`).
+    """
+    if panel_df.empty:
+        return panel_df
+
+    out = enrich_panel_with_multi_tf_indicators(panel_df)
+    needed = ("rbv_300s_per_sqrt_sec", "lm_jump_15s", "lm_jump_60s", "b5m_bb_bw_bps", "btc_tfi_30s", "vol_z_1m")
+    if all(col in out.columns for col in needed):
+        return out
+
+    out = out.sort_values("ts_utc_sec").reset_index(drop=True).copy()
+    out["ts_utc_sec"] = out["ts_utc_sec"].astype(np.int64)
+    min_ts, max_ts = int(out["ts_utc_sec"].min()), int(out["ts_utc_sec"].max())
+
+    # Prefer explicit `btc_1s_df` or companion `HIST_BTC_1S_CSV` when timestamps overlap so volume/TFI are exact
+    src_btc: Optional[pd.DataFrame] = None
+    if btc_1s_df is not None and not btc_1s_df.empty:
+        src_btc = btc_1s_df
+    elif "volume" not in out.columns:
+        p_btc = Path(Config.HIST_BTC_1S_CSV)
+        if p_btc.exists() and p_btc.stat().st_size > 0:
+            try:
+                cand = pd.read_csv(p_btc)
+                if "ts_utc_sec" in cand.columns and not cand.empty:
+                    c_min, c_max = int(cand["ts_utc_sec"].min()), int(cand["ts_utc_sec"].max())
+                    if c_min <= max_ts and c_max >= min_ts:
+                        src_btc = cand[(cand["ts_utc_sec"] >= min_ts - 3700) & (cand["ts_utc_sec"] <= max_ts + 5)]
+            except Exception:
+                src_btc = None
+
+    if src_btc is not None and not src_btc.empty:
+        px_col = "close" if "close" in src_btc.columns else "btc_close"
+        cols = ["ts_utc_sec", px_col] + [c for c in ("volume", "taker_buy_volume") if c in src_btc.columns]
+        tl = src_btc[cols].dropna(subset=["ts_utc_sec", px_col]).drop_duplicates("ts_utc_sec").sort_values("ts_utc_sec").copy()
+        tl = tl.rename(columns={px_col: "px"})
+    else:
+        cols = ["ts_utc_sec", "btc_close"] + [c for c in ("volume", "taker_buy_volume") if c in out.columns]
+        tl = out[cols].dropna(subset=["ts_utc_sec", "btc_close"]).drop_duplicates("ts_utc_sec").sort_values("ts_utc_sec").copy()
+        tl = tl.rename(columns={"btc_close": "px"})
+
+    tl["ts_utc_sec"] = tl["ts_utc_sec"].astype(np.int64)
+    px_arr = tl["px"].to_numpy(dtype=float, copy=True)
+    log_p = np.log(np.maximum(px_arr, 1e-9))
+    n = len(log_p)
+
+    r5 = np.zeros(n, dtype=float)
+    if n > 5:
+        r5[5:] = log_p[5:] - log_p[:-5]
+    r15 = np.zeros(n, dtype=float)
+    if n > 15:
+        r15[15:] = log_p[15:] - log_p[:-15]
+    r60 = np.zeros(n, dtype=float)
+    if n > 60:
+        r60[60:] = log_p[60:] - log_p[:-60]
+
+    bp5 = np.zeros(n, dtype=float)
+    if n > 10:
+        abs_r5 = np.abs(r5)
+        bp5[5:] = (math.pi / 2.0) * abs_r5[5:] * abs_r5[:-5]
+    rbv_var = pd.Series(bp5).rolling(window=300, min_periods=20).mean().to_numpy() / 5.0
+    rbv_sig = np.sqrt(np.maximum(np.nan_to_num(rbv_var, nan=1.44e-8), 1e-12))
+
+    tl["rbv_300s_per_sqrt_sec"] = rbv_sig
+    tl["lm_jump_15s"] = r15 / np.maximum(rbv_sig * math.sqrt(15.0), 1e-6)
+    tl["lm_jump_60s"] = r60 / np.maximum(rbv_sig * math.sqrt(60.0), 1e-6)
+
+    if "volume" in tl.columns and "taker_buy_volume" in tl.columns:
+        vol = tl["volume"].to_numpy(dtype=float, copy=True)
+        tbuy = tl["taker_buy_volume"].to_numpy(dtype=float, copy=True)
+        sv30 = pd.Series(2.0 * tbuy - vol).rolling(window=30, min_periods=1).sum().to_numpy()
+        tv30 = pd.Series(vol).rolling(window=30, min_periods=1).sum().to_numpy()
+        tl["btc_tfi_30s"] = sv30 / np.maximum(tv30, 0.05)
+
+        v60 = pd.Series(vol).rolling(window=60, min_periods=10).sum()
+        vm1h = v60.rolling(window=3600, min_periods=300).mean()
+        vs1h = v60.rolling(window=3600, min_periods=300).std(ddof=0)
+        tl["vol_z_1m"] = ((v60 - vm1h) / np.maximum(vs1h, 1e-6)).fillna(0.0).to_numpy()
+    else:
+        tl["btc_tfi_30s"] = 0.0
+        tl["vol_z_1m"] = 0.0
+
+    # Causal 5m-bar 20-period Bollinger Bandwidth (`b5m_bb_bw_bps`)
+    tl["bar5_id"] = tl["ts_utc_sec"] // 300
+    bars5 = tl.groupby("bar5_id", as_index=False).agg(close=("px", "last"), cnt=("px", "count"))
+    bars5 = bars5[bars5["cnt"] >= 60].reset_index(drop=True)
+    if not bars5.empty:
+        bars5["avail_ts"] = (bars5["bar5_id"].astype(np.int64) + 1) * 300
+        sma20 = bars5["close"].rolling(20, min_periods=5).mean()
+        std20 = bars5["close"].rolling(20, min_periods=5).std(ddof=0)
+        bars5["b5m_bb_bw_bps"] = ((4.0 * std20) / np.maximum(sma20, 1.0)) * 1e4
+
+    merge_1s_cols = [
+        c for c in ("rbv_300s_per_sqrt_sec", "lm_jump_15s", "lm_jump_60s", "btc_tfi_30s", "vol_z_1m")
+        if c not in out.columns
+    ]
+    if merge_1s_cols:
+        out = pd.merge_asof(
+            out,
+            tl[["ts_utc_sec"] + merge_1s_cols].sort_values("ts_utc_sec"),
+            on="ts_utc_sec",
+            direction="backward",
+        )
+    if "b5m_bb_bw_bps" not in out.columns:
+        if not bars5.empty:
+            out = pd.merge_asof(
+                out,
+                bars5[["avail_ts", "b5m_bb_bw_bps"]].sort_values("avail_ts"),
+                left_on="ts_utc_sec",
+                right_on="avail_ts",
+                direction="backward",
+            ).drop(columns=["avail_ts"])
+        else:
+            out["b5m_bb_bw_bps"] = 140.0
+
+    sort_cols = ["slug", "ts_utc_sec"] if "slug" in out.columns else ["ts_utc_sec"]
+    return out.sort_values(sort_cols).reset_index(drop=True)
+
+
 def evaluate_indicators(
     *,
     proposed_side: str,
@@ -187,9 +320,6 @@ def evaluate_indicators(
             notes={"reject": "extreme_vol_wide_spread_regime", "rv_sec": round(rv_per_sqrt_sec, 6)},
         )
 
-    # `ofi` passed from `book.ofi_accum` is signed in `proposed_side` direction (+ means retail bought our side).
-    # Empirical cluster-robust regression shows aggressive 10s Polymarket taker OFI is contrarian (`beta = -0.33..-0.66`):
-    # fading retail taker sweeps on the opposite side (`ofi < 0` on our side) increases edge!
     ofi_norm = max(-1.0, min(1.0, float(ofi) / max(100.0, 100.0 + float(ofi_vol_10s))))
     contrarian_ofi_lr = -0.32 * ofi_norm
     meta_p = 0.58 + max(-0.08, min(0.12, -0.10 * ofi_norm))

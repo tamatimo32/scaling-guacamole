@@ -148,6 +148,7 @@ class LivePosition:
     entry_model_prob: Optional[float] = None
     entry_meta_prob: Optional[float] = None
     entry_fee_est_usdc: float = 0.0
+    entry_extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -179,6 +180,7 @@ class PendingOrder:
 class RuntimeState:
     day_utc: str
     mode: str = "DRY_RUN"
+    strategy: str = ""
     realized_pnl_today: float = 0.0
     realized_pnl_total: float = 0.0
     consecutive_losses: int = 0
@@ -188,3 +190,4 @@ class RuntimeState:
     traded_slugs: list[str] = field(default_factory=list)
     position: Optional[dict[str, Any]] = None
     pending_order: Optional[dict[str, Any]] = None
+    pending_redeems: list[dict[str, Any]] = field(default_factory=list)

@@ -21,20 +21,20 @@ from pm_bot.utils import ceil_to_tick, round_tick
 
 class BbAdxStrategy(BaseStrategy):
     """
-    Study 2 Multi-Timeframe Bollinger Band + Wilder DMI (`ADX`, `+DI`, `-DI`) + Structural TWAP Strategy:
+    Study 2 Multi-Timeframe Bollinger Band + Wilder DMI (`ADX`, `+DI`, `-DI`) + Structural TWAP Strategy
+    (hardened with live L1 depth/ask-wall guards, pre-TWAP wick filter, and historical-only trade OFI):
 
     Combines:
     1. Basis-matched TWAP structural probability `p_struct` (`0.80 * rv_300s`, `sigma_oracle = $2.0`,
        cubic `tau^3 / 10800` variance decay inside the final 60s Chainlink TWAP window).
-    2. Symmetric zero-intercept log-odds pool (`Model B` calibrated via 4-fold purged CV):
-         L_post = 0.3608 * L_struct + 0.6562 * L_mkt - 0.3114 * ofi_norm
+    2. Symmetric zero-intercept log-odds pool (`Model B` calibrated via purged CV):
+         L_post = 0.3608 * L_struct + 0.6562 * L_mkt - 0.3114 * ofi_norm_hist
                   + 0.6291 * ind_1m_rev + 0.3958 * ind_5m_trend + 0.4323 * ind_15s_mom
-       where:
-         - `ind_1m_rev`: 1m Bollinger Band mean reversion gated by low `1m ADX < 24`
-         - `ind_5m_trend`: 5m `(+DI - -DI)/(+DI + -DI)` trend continuation gated by `5m ADX > 22` & non-falling slope
-         - `ind_15s_mom`: 15s high-ADX (`> 25`) momentum carry across binary settlement
+       (Note: `-0.3114 * ofi_norm` is applied only on historical trade-tape OFI; live L1 passive
+       queue OFI has opposite sign semantics and is zeroed out to prevent buying into ask dumps.)
     3. Pre-TWAP transition window (`tau in [50, 95]s` default, liquid interior quotes `[0.25, 0.75]`),
-       anti-band-walk guard, and hold-to-settlement execution to avoid double spread + double parabolic taker fees.
+       anti-band-walk guard, pre-TWAP opposing `twap_60s` wick rejection, L1 depth/imbalance guards,
+       and hold-to-settlement execution.
     """
 
     name = "bb_adx"
@@ -109,7 +109,6 @@ class BbAdxStrategy(BaseStrategy):
             _reject(f"missing BTC {', '.join(missing_parts)}")
             return None
 
-        # Extract precomputed or rolling causal multi-timeframe BB + ADX/DI values
         rv300 = float(btc.rv_60s_per_sqrt_sec)
         adx_1m, bbz_1m = 25.0, 0.0
         adx_5m, slope_5m, di_5m = 25.0, 0.0, 0.0
@@ -152,7 +151,12 @@ class BbAdxStrategy(BaseStrategy):
 
         l_struct = logit(p_struct)
         l_mkt = logit(clamp_prob(yes_mid, 1e-4))
-        ofi_norm = max(-1.0, min(1.0, float(yes_book.ofi_accum) / (100.0 + max(0.0, vol_10s))))
+        # Apply contrarian trade-tape OFI ONLY on historical `/v2/trades` replay;
+        # live L1 passive queue OFI (`book`/`price_change`) has inverted sign and must not boost ask dumps!
+        if yes_book.source_event == "historical_1s":
+            ofi_norm = max(-1.0, min(1.0, float(yes_book.ofi_accum) / (100.0 + max(0.0, vol_10s))))
+        else:
+            ofi_norm = 0.0
 
         ind_1m_rev = -max(-3.5, min(3.5, bbz_1m)) * max(0.0, min(1.0, (24.0 - adx_1m) / 24.0))
         ind_5m_trend = di_5m * max(0.0, min(1.5, (adx_5m - 22.0) / 25.0)) * (1.0 if slope_5m >= 0.0 else 0.0)
@@ -172,29 +176,58 @@ class BbAdxStrategy(BaseStrategy):
         px_lo = float(getattr(Config, "BB_ADX_MIN_PRICE", 0.25))
         px_hi = float(getattr(Config, "BB_ADX_MAX_PRICE", 0.75))
         min_edge = float(getattr(Config, "BB_ADX_MIN_NET_EDGE", 0.05))
+        min_bid_sh = float(getattr(Config, "ENTRY_MIN_BEST_BID_SIZE_SHARES", 8.0))
+        min_bid_usdc = float(getattr(Config, "ENTRY_MIN_TOP_BID_USDC", 4.0))
+        min_bid_ratio = float(getattr(Config, "ENTRY_MIN_BID_DEPTH_RATIO", 0.10))
+        std_pre = math.sqrt((float(btc.spot_price) * 0.80 * max(1e-6, rv300)) ** 2 * max(secs_to_close - 40.0, 1.0) + 4.0)
 
         best_candidate: Optional[TradeDecision] = None
+        last_gate_reject = ""
         for side, book, p_side, book_spread in (
             ("yes", yes_book, p_yes_mod, yes_spread),
             ("no", no_book, 1.0 - p_yes_mod, no_spread),
         ):
-            # Structural TWAP directional alignment (`follow` mode)
             if side == "yes" and z_twap < 0.50:
                 continue
             if side == "no" and z_twap > -0.50:
                 continue
 
+            # Pre-TWAP opposing 60s TWAP wick guard: reject weak spot wicks (`|z_twap| < 0.85` at `tau > 60s`)
+            # when trailing 60s BTC TWAP sits >0.50 std on the opposite side of strike!
+            if secs_to_close > 60.0 and btc.twap_60s is not None and abs(z_twap) < 0.85:
+                twap_gap = float(btc.twap_60s) - float(btc.target_price)
+                if side == "yes" and twap_gap < -0.50 * std_pre:
+                    last_gate_reject = f"pre-TWAP wick rejected (twap_gap=${twap_gap:+.1f} vs spot)"
+                    continue
+                if side == "no" and twap_gap > 0.50 * std_pre:
+                    last_gate_reject = f"pre-TWAP wick rejected (twap_gap=${twap_gap:+.1f} vs spot)"
+                    continue
+
             # Anti-band-walk guard: never buy into an opposing high-ADX 5m/15s cascade
             if side == "yes" and ((adx_5m >= 24.0 and di_5m < -0.12 and bbz_1m < -0.5) or (adx_15s >= 28.0 and bbz_15s < -1.2)):
+                last_gate_reject = "anti-band-walk opposing cascade"
                 continue
             if side == "no" and ((adx_5m >= 24.0 and di_5m > 0.12 and bbz_1m > 0.5) or (adx_15s >= 28.0 and bbz_15s > 1.2)):
+                last_gate_reject = "anti-band-walk opposing cascade"
                 continue
 
             bid, ask = book.best_bid, book.best_ask
             if bid is None or ask is None or not (px_lo <= ask <= px_hi):
                 continue
             if book_spread > Config.MAX_SPREAD_LATE_ENTRY:
+                last_gate_reject = f"spread {book_spread:.3f} > {Config.MAX_SPREAD_LATE_ENTRY:.3f}"
                 continue
+
+            # Live L1 ghost-book & 10:1 ask-wall crash guards
+            if book.source_event != "synthetic_last_trade" and book.best_bid_size is not None:
+                if book.best_bid_size < min_bid_sh or (bid * book.best_bid_size) < min_bid_usdc:
+                    last_gate_reject = f"thin L1 bid ({book.best_bid_size:.1f} sh / ${bid * book.best_bid_size:.2f})"
+                    continue
+                if book.best_ask_size is not None and book.best_ask_size >= 100.0:
+                    bid_ratio = book.best_bid_size / max(1e-6, book.best_bid_size + book.best_ask_size)
+                    if bid_ratio < min_bid_ratio:
+                        last_gate_reject = f"severe L1 ask wall (bid_ratio={bid_ratio:.1%})"
+                        continue
 
             fee_per_share = polymarket_taker_fee_usdc(1.0, ask, Config.TAKER_FEE_COEFF_BTC_SHORT)
             net_edge = p_side - ask - fee_per_share
@@ -203,7 +236,8 @@ class BbAdxStrategy(BaseStrategy):
 
             if Config.QUANT_USE_KELLY_SIZING:
                 kelly_f = brier_tiered_kelly_fraction(p_side, ask, rolling_brier=0.15)
-                stake = max(8.0, min(Config.QUANT_MAX_STAKE_USDC, round(500.0 * 0.25 * (kelly_f / 0.40), 2)))
+                bankroll = max(20.0, float(getattr(Config, "QUANT_BANKROLL_USDC", 100.0)))
+                stake = max(2.0, min(Config.QUANT_MAX_STAKE_USDC, round(bankroll * 0.25 * (kelly_f / 0.40), 2)))
             else:
                 stake = max(1.0, float(Config.STAKE_USDC))
 
@@ -260,7 +294,7 @@ class BbAdxStrategy(BaseStrategy):
                 best_candidate = cand
 
         if best_candidate is None:
-            _reject(f"no side met bb_adx net_edge >= {min_edge:.3f}")
+            _reject(last_gate_reject or f"no side met bb_adx net_edge >= {min_edge:.3f}")
         return best_candidate
 
     def evaluate_exit(

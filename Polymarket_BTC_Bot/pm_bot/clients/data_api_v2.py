@@ -268,8 +268,23 @@ class PolymarketDataApiV2Client:
         return out
 
     def fetch_redeemable_positions(self, user_address: str) -> list[tuple[str, str]]:
-        """Return deduplicated `(condition_id, label)` pairs ready for CTF redemption."""
-        rows = self.fetch_positions(user_address, status="REDEEMABLE")
+        """
+        Return deduplicated `(condition_id, label)` pairs ready for CTF redemption.
+        Queries Data API v2 (`status=REDEEMABLE`) and transparently supplements from root
+        `/positions?user=...&redeemable=true` if `/v2` returns empty or HTTP 400.
+        """
+        if not user_address:
+            return []
+        rows = list(self.fetch_positions(user_address, status="REDEEMABLE"))
+        if not rows and not self._v2_unavailable:
+            _, legacy_payload = self._get_url(
+                f"{self.root_url}/positions",
+                params={"user": user_address, "redeemable": "true", "limit": 200},
+                retries=2,
+            )
+            legacy_rows, _ = self._unwrap_data_and_cursor(legacy_payload)
+            rows.extend(legacy_rows)
+
         seen: set[str] = set()
         out: list[tuple[str, str]] = []
         for row in rows:
@@ -277,7 +292,7 @@ class PolymarketDataApiV2Client:
             if not cid or cid.lower() in seen:
                 continue
             seen.add(cid.lower())
-            label = str(row.get("slug") or row.get("event_slug") or row.get("title") or cid[:16])
+            label = str(row.get("slug") or row.get("event_slug") or row.get("eventSlug") or row.get("title") or cid[:16])
             out.append((cid, label[:120]))
         return out
 

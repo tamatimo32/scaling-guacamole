@@ -243,13 +243,15 @@ def test_stale_opening_ask_size_cleared_on_price_level_move_and_l2_sweep():
     assert abs(avail - (10 * 0.48 + 150 * 0.49)) < 1e-6
 
 
-def test_dynamic_ws_subscribe_unsubscribe_and_watchdog():
+def test_dynamic_ws_subscribe_unsubscribe_and_watchdog(tmp_path, monkeypatch):
     import json
     import time
     import pytest
     from pm_bot.clients.clob_ws import MarketWsClient
     from pm_bot.config import Config
 
+    monkeypatch.setattr(Config, "AUDIT_JSONL", str(tmp_path / "ws_wd_audit.jsonl"))
+    monkeypatch.setattr(Config, "CONSOLE_LOG_FILE", str(tmp_path / "ws_wd_console.log"))
     sent_payloads = []
 
     class DummySock:
@@ -425,37 +427,80 @@ def test_fetch_market_books_binary_desync_and_quiet_refresh():
     assert ws_degraded2 is False
 
 
-def test_mode_file_isolation_and_balance_cache(tmp_path, monkeypatch):
+def test_mode_and_strategy_file_isolation_and_balance_cache(tmp_path, monkeypatch):
     import json
-    import time
     from pm_bot.clients.trader import RedeemManager, Trader
     from pm_bot.config import Config
     from pm_bot.execution.live_engine import LiveBotEngine
+    from pm_bot.strategies.base import create_strategy
 
     try:
-        # 1. Mode path separation: DRY_RUN vs LIVE never share state, CSV, audit, or console log
-        Config.set_dry_run(True)
-        assert Config.STATE_FILE.endswith("dry_run_state.json")
-        assert Config.LIVE_TRADES_CSV.endswith("dry_run_trades.csv")
-        assert Config.CONSOLE_LOG_FILE.endswith("dry_run_console.log")
+        # 1. Mode + Strategy path separation: every (DRY_RUN|LIVE, strategy) pair has isolated files
+        Config.bind_runtime_files(True, "meta_ens")
+        assert Config.STATE_FILE.endswith("dry_run_meta_ens_state.json")
+        assert Config.LIVE_TRADES_CSV.endswith("dry_run_meta_ens_trades.csv")
+        assert Config.AUDIT_JSONL.endswith("dry_run_meta_ens_audit.jsonl")
+        assert Config.CONSOLE_LOG_FILE.endswith("dry_run_console.log") is False
+        assert Config.CONSOLE_LOG_FILE.endswith("dry_run_meta_ens_console.log")
+
+        Config.set_strategy("bb_adx")
+        assert Config.STATE_FILE.endswith("dry_run_bb_adx_state.json")
+        assert Config.LIVE_TRADES_CSV.endswith("dry_run_bb_adx_trades.csv")
+        assert Config.CONSOLE_LOG_FILE.endswith("dry_run_bb_adx_console.log")
 
         Config.set_dry_run(False)
-        assert Config.STATE_FILE.endswith("real_live_state.json")
-        assert Config.LIVE_TRADES_CSV.endswith("real_live_trades.csv")
-        assert Config.CONSOLE_LOG_FILE.endswith("real_live_console.log")
+        assert Config.STATE_FILE.endswith("real_live_bb_adx_state.json")
+        assert Config.LIVE_TRADES_CSV.endswith("real_live_bb_adx_trades.csv")
+        assert Config.CONSOLE_LOG_FILE.endswith("real_live_bb_adx_console.log")
 
-        # 2. Cross-mode state guard: LIVE mode never imports DRY_RUN state JSON
+        Config.set_strategy("meta_ens")
+        assert Config.STATE_FILE.endswith("real_live_meta_ens_state.json")
+        assert Config.LIVE_TRADES_CSV.endswith("real_live_meta_ens_trades.csv")
+
+        # 2. Cross-mode AND cross-strategy state guards
+        Config.CONSOLE_LOG_FILE = str(tmp_path / "test_console.log")
+        Config.AUDIT_JSONL = str(tmp_path / "test_audit.jsonl")
         fake_state = tmp_path / "contaminated_state.json"
         fake_state.write_text(
-            json.dumps({"day_utc": "2026-12-05", "mode": "DRY_RUN", "realized_pnl_today": 12.07, "realized_pnl_total": 50.0, "traded_slugs": ["s1"]}),
+            json.dumps(
+                {
+                    "day_utc": "2026-12-05",
+                    "mode": "DRY_RUN",
+                    "strategy": "meta_ens",
+                    "realized_pnl_today": 12.07,
+                    "realized_pnl_total": 50.0,
+                    "traded_slugs": ["s1"],
+                }
+            ),
             encoding="utf-8",
         )
         Config.STATE_FILE = str(fake_state)
         eng = LiveBotEngine.__new__(LiveBotEngine)
+        eng.strategy = create_strategy("meta_ens")
         st_live = eng._load_state()
         assert st_live.mode == "LIVE"
+        assert st_live.strategy == "meta_ens"
         assert st_live.realized_pnl_total == 0.0
         assert st_live.traded_slugs == []
+
+        # Same mode (LIVE), wrong strategy (bb_adx state read by meta_ens engine) -> also rejected!
+        fake_state.write_text(
+            json.dumps(
+                {
+                    "day_utc": "2026-12-05",
+                    "mode": "LIVE",
+                    "strategy": "bb_adx",
+                    "realized_pnl_today": -9.98,
+                    "realized_pnl_total": -9.98,
+                    "traded_slugs": ["s_bb"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        st_strat_isolated = eng._load_state()
+        assert st_strat_isolated.strategy == "meta_ens"
+        assert st_strat_isolated.realized_pnl_total == 0.0
+        assert st_strat_isolated.traded_slugs == []
 
         # 3. Trader in-memory USDC balance cache (0ms hit, adjust on spend, invalidate on redeem)
         tr = Trader(require_auth=False)
@@ -488,7 +533,7 @@ def test_mode_file_isolation_and_balance_cache(tmp_path, monkeypatch):
         monkeypatch.setenv("POLY_BUILDER_PASSPHRASE", "bp_test")
         assert RedeemManager._resolve_builder_creds() == ("bk_test", "bs_test", "bp_test")
     finally:
-        Config.set_dry_run(True)
+        Config.bind_runtime_files(True, "meta_ens")
 
 
 def test_live_fok_instant_fill_and_risk_breakers(tmp_path):
@@ -502,12 +547,16 @@ def test_live_fok_instant_fill_and_risk_breakers(tmp_path):
 
     orig_state = Config.STATE_FILE
     orig_csv = Config.LIVE_TRADES_CSV
+    orig_log = Config.CONSOLE_LOG_FILE
+    orig_audit = Config.AUDIT_JSONL
     orig_consec = Config.MAX_CONSECUTIVE_LOSSES
     orig_daily = Config.MAX_DAILY_LOSS_USDC
     try:
         Config.set_dry_run(False)
         Config.STATE_FILE = str(tmp_path / "real_live_state.json")
         Config.LIVE_TRADES_CSV = str(tmp_path / "real_live_trades.csv")
+        Config.CONSOLE_LOG_FILE = str(tmp_path / "real_live_console.log")
+        Config.AUDIT_JSONL = str(tmp_path / "real_live_audit.jsonl")
         Config.MAX_CONSECUTIVE_LOSSES = 2
         Config.MAX_DAILY_LOSS_USDC = 10.0
 
@@ -589,11 +638,13 @@ def test_live_fok_instant_fill_and_risk_breakers(tmp_path):
         Config.set_dry_run(True)
         Config.STATE_FILE = orig_state
         Config.LIVE_TRADES_CSV = orig_csv
+        Config.CONSOLE_LOG_FILE = orig_log
+        Config.AUDIT_JSONL = orig_audit
         Config.MAX_CONSECUTIVE_LOSSES = orig_consec
         Config.MAX_DAILY_LOSS_USDC = orig_daily
 
 
-def test_polymarket_2026_unified_sdk_relayer_and_builder(monkeypatch):
+def test_polymarket_2026_unified_sdk_relayer_and_builder(tmp_path, monkeypatch):
     from decimal import Decimal
     from types import SimpleNamespace
     from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
@@ -605,6 +656,9 @@ def test_polymarket_2026_unified_sdk_relayer_and_builder(monkeypatch):
         resolve_relayer_api_key_creds,
     )
     from pm_bot.config import Config
+
+    monkeypatch.setattr(Config, "CONSOLE_LOG_FILE", str(tmp_path / "sdk_console.log"))
+    monkeypatch.setattr(Config, "AUDIT_JSONL", str(tmp_path / "sdk_audit.jsonl"))
 
     # 1. ApiKeyCreds (.key) normalization for UserChannelReconciler & PolyBolt
     creds_obj = SimpleNamespace(key="clob-uuid-key", secret="sec123", passphrase="pass123")
@@ -738,6 +792,8 @@ def test_polymarket_2026_unified_sdk_relayer_and_builder(monkeypatch):
 
     try:
         Config.set_dry_run(False)
+        Config.CONSOLE_LOG_FILE = str(tmp_path / "sdk_console.log")
+        Config.AUDIT_JSONL = str(tmp_path / "sdk_audit.jsonl")
         tr.adjust_cached_balance(-5.0)
         assert tr.get_balance_usdc() == 26.0
         rm = RedeemManager(tr, PolymarketDataApiV2Client())
@@ -806,10 +862,14 @@ def test_prewarm_ws_preflight_and_fak_min_depth_guard(tmp_path):
     # 2. Fix #2 & Fix #3: Pre-flight WS ask jump guard, $2.00 FAK min-depth guard, and partial FAK fill accounting
     orig_state = Config.STATE_FILE
     orig_csv = Config.LIVE_TRADES_CSV
+    orig_log = Config.CONSOLE_LOG_FILE
+    orig_audit = Config.AUDIT_JSONL
     try:
         Config.set_dry_run(False)
         Config.STATE_FILE = str(tmp_path / "real_live_state.json")
         Config.LIVE_TRADES_CSV = str(tmp_path / "real_live_trades.csv")
+        Config.CONSOLE_LOG_FILE = str(tmp_path / "real_live_console.log")
+        Config.AUDIT_JSONL = str(tmp_path / "real_live_audit.jsonl")
 
         eng = LiveBotEngine.__new__(LiveBotEngine)
         eng._state_lock = threading.Lock()
@@ -892,6 +952,302 @@ def test_prewarm_ws_preflight_and_fak_min_depth_guard(tmp_path):
         Config.set_dry_run(True)
         Config.STATE_FILE = orig_state
         Config.LIVE_TRADES_CSV = orig_csv
+        Config.CONSOLE_LOG_FILE = orig_log
+        Config.AUDIT_JSONL = orig_audit
+
+
+def test_ws_excess_server_lag_clock_skew_safe_and_quote_only_freshness(tmp_path, monkeypatch):
+    import json
+    import time
+    from pm_bot.clients.clob_ws import MarketWsClient
+    from pm_bot.config import Config
+    from pm_bot.models import LiveBook
+
+    monkeypatch.setattr(Config, "CONSOLE_LOG_FILE", str(tmp_path / "ws_console.log"))
+    monkeypatch.setattr(Config, "AUDIT_JSONL", str(tmp_path / "ws_audit.jsonl"))
+    monkeypatch.setattr(Config, "WS_MAX_EXCESS_EVENT_LAG_SEC", 1.0)
+
+    ws = MarketWsClient()
+    reconnected_reasons = []
+    ws.force_reconnect = lambda reason="": reconnected_reasons.append(reason)  # type: ignore[method-assign]
+
+    # Host local clock is +5.0s ahead of server clock (normal NTP skew): should calibrate cleanly with 0 disconnects
+    now_local = time.time()
+    server_now_ms = int((now_local - 5.0) * 1000)
+    ws._handle_msg(
+        {
+            "event_type": "book",
+            "asset_id": "tok_lag",
+            "timestamp": str(server_now_ms),
+            "bids": [{"price": "0.52", "size": "40"}],
+            "asks": [{"price": "0.54", "size": "40"}],
+        }
+    )
+    assert reconnected_reasons == []
+    b0 = ws.get_live_book("tok_lag")
+    assert b0 is not None and b0.best_ask == 0.54
+
+    # Simulate a genuine 1.85s server-side buffered frame (`server_now - 1.85s` -> excess_lag > 1.0s):
+    # stale quote must be rejected and force_reconnect triggered!
+    delayed_ms = int((now_local - 5.0 - 1.85) * 1000)
+    ws._handle_msg(
+        {
+            "event_type": "price_change",
+            "timestamp": str(delayed_ms),
+            "price_changes": [{"asset_id": "tok_lag", "best_bid": "0.61", "best_ask": "0.63"}],
+        }
+    )
+    assert len(reconnected_reasons) == 1
+    assert reconnected_reasons[0].startswith("ws_server_lag:")
+    assert ws.get_live_book("tok_lag").best_ask == 0.54  # Delayed 0.63 quote was NOT applied!
+
+    # `tick_size_change` must update tick_size WITHOUT refreshing stale last_update_ts or overwriting rest_fallback
+    stale_ts = now_local - 4.0
+    ws.sync_from_rest_book(
+        LiveBook(
+            token_id="tok_tick",
+            best_bid=0.48,
+            best_ask=0.50,
+            tick_size=0.01,
+            last_update_ts=stale_ts,
+            source_event="rest_fallback",
+        )
+    )
+    ws._handle_msg({"event_type": "tick_size_change", "asset_id": "tok_tick", "new_tick_size": "0.001"})
+    bt = ws.get_live_book("tok_tick")
+    assert bt.tick_size == 0.001
+    assert bt.last_update_ts == stale_ts
+    assert bt.source_event == "rest_fallback"
+
+
+def test_btc_background_htf_cache_and_live_meta_ens_features():
+    import time
+    from pm_bot.clients.btc_price_client import BtcPriceClient
+
+    btc = BtcPriceClient()
+    now_sec = int(time.time())
+    base_ts = now_sec - 1700  # 1700s of recent 1-second BTC + volume history
+    with btc._lock:
+        for i in range(1700):
+            t = base_ts + i
+            px = 68_000.0 + 12.0 * ((i // 60) % 10) + (2.5 if (i % 5 == 0) else -0.5)
+            btc._sec_buffer.append((t, px))
+            btc._vol_buffer[t] = (1.8, 1.15)
+
+    def _fake_bg_binance_get(path, params=None, timeout=5):
+        interval = (params or {}).get("interval", "1m")
+        step_ms = 60_000 if interval == "1m" else 300_000
+        end_open_ms = ((now_sec * 1000) // step_ms - 85) * step_ms
+        bars = []
+        for idx in range(86):
+            o_ms = end_open_ms + idx * step_ms
+            c_px = 68_000.0 + 4.0 * idx
+            bars.append([o_ms, str(c_px - 5.0), str(c_px + 8.0), str(c_px - 9.0), str(c_px), str(22.0 + (idx % 7))])
+        return bars
+
+    cached_htf = btc._compute_htf_bar_cache(_fake_bg_binance_get)
+    with btc._lock:
+        btc._tf_cached_row = cached_htf
+        btc._tf_cache_minute = now_sec // 60
+        btc._tf_cache_wall_ts = time.time()
+
+    # Forbid any synchronous HTTP inside get_live_indicator_frame() on the hot entry path!
+    btc.session.get = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Unexpected sync HTTP in hot path!"))  # type: ignore[method-assign]
+
+    t0 = time.perf_counter()
+    df = btc.get_live_indicator_frame(spot_price=68_095.0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert elapsed_ms < 25.0
+    assert not df.empty
+    row = df.iloc[-1]
+    for col in (
+        "rv_300s_per_sqrt_sec",
+        "rbv_300s_per_sqrt_sec",
+        "lm_jump_15s",
+        "lm_jump_60s",
+        "btc_tfi_30s",
+        "vol_z_1m",
+        "b5m_bb_bw_bps",
+        "tf15s_adx",
+        "tf1m_adx",
+        "tf5m_adx",
+    ):
+        assert col in df.columns
+        assert row[col] == row[col]
+    assert float(row["btc_tfi_30s"]) > 0.0
+    assert float(row["b5m_bb_bw_bps"]) > 0.0
+
+
+def test_crash_through_abort_rest_expiry_and_settlement_safety(tmp_path, monkeypatch):
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from pm_bot.clients.clob_ws import MarketWsClient
+    from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
+    from pm_bot.clients.trader import Trader
+    from pm_bot.config import Config
+    from pm_bot.execution.live_engine import LiveBotEngine
+    from pm_bot.models import BtcSnapshot, LiveBook, LivePosition, TradeDecision
+    from pm_bot.strategies.base import create_strategy
+
+    monkeypatch.setattr(Config, "DRY_RUN", False)
+    monkeypatch.setattr(Config, "STATE_FILE", str(tmp_path / "settle_state.json"))
+    monkeypatch.setattr(Config, "LIVE_TRADES_CSV", str(tmp_path / "settle_trades.csv"))
+    monkeypatch.setattr(Config, "CONSOLE_LOG_FILE", str(tmp_path / "settle_console.log"))
+    monkeypatch.setattr(Config, "AUDIT_JSONL", str(tmp_path / "settle_audit.jsonl"))
+
+    # 1. Dry-run REST simulation aborts when live ask crashed >3c below signal ask (`0.62 -> 0.45`)
+    tr_sim = Trader(require_auth=False)
+    tr_sim._fetch_order_book_raw = lambda tid: SimpleNamespace(  # type: ignore[method-assign]
+        bids=[SimpleNamespace(price="0.43", size="50")],
+        asks=[SimpleNamespace(price="0.45", size="50")],
+        tick_size="0.01",
+    )
+    ok_sim, sh_sim, _, px_sim, note_sim = tr_sim.simulate_fok_buy_rest(
+        "tok_crash", 5.0, 0.65, fallback_ask=0.62, allow_fak=True, min_fill_usdc=2.0
+    )
+    assert ok_sim is False
+    assert sh_sim == 0.0
+    assert px_sim == 0.45
+    assert "aborted_adverse_ask_crash" in note_sim
+
+    # 2. Live engine pre-flight aborts on >3c downside crash AND on 10:1 L1 ask wall
+    eng = LiveBotEngine.__new__(LiveBotEngine)
+    eng.strategy = create_strategy("meta_ens")
+    eng._state_lock = threading.Lock()
+    eng.state = eng._load_state()
+    eng._unredeemed_win_until_ts = 0.0
+    eng._last_pending_redeem_try_ts = 0.0
+    eng.market_ws = MarketWsClient()
+    eng.telegram = SimpleNamespace(
+        notify_entry=lambda **kw: None,
+        notify_resolved=lambda **kw: None,
+        notify_alert=lambda **kw: None,
+    )
+    sent = []
+    eng.trader = SimpleNamespace(
+        authenticated=True,
+        data_api_user_address="0xuser",
+        get_balance_usdc=lambda force_refresh=False: 31.0,
+        invalidate_balance_cache=lambda: None,
+        buy_market=lambda *a, **kw: sent.append(a),
+        get_live_book_rest=lambda tid: LiveBook(
+            token_id=tid, best_bid=0.50, best_ask=0.52, last_update_ts=time.time(), source_event="rest_fallback"
+        ),
+    )
+    mkt = {
+        "slug": "btc-updown-5m-crash",
+        "market_id": "m_c",
+        "condition_id": "0xcond_win",
+        "tokens": {"yes": {"token_id": "ty_c"}, "no": {"token_id": "tn_c"}},
+        "end_time": datetime.now(timezone.utc) + timedelta(seconds=60),
+    }
+    dec = TradeDecision(
+        side="no",
+        token_id="tn_c",
+        bid=0.60,
+        ask=0.62,
+        tick=0.01,
+        worst_buy=0.65,
+        stake_usdc=5.0,
+        est_shares=8.06,
+        stop_price=0.01,
+        strategy_name="meta_ens",
+        secs_to_close=60.0,
+        yes_mid=0.39,
+        no_mid=0.61,
+        yes_spread=0.02,
+        no_spread=0.02,
+    )
+    eng.market_ws.books["tn_c"] = LiveBook(
+        token_id="tn_c", best_bid=0.43, best_ask=0.45, best_bid_size=30.0, best_ask_size=30.0, last_update_ts=time.time()
+    )
+    assert eng.place_entry(mkt, dec) is False
+    assert sent == []
+
+    # 10:1 L1 ask wall (`9.98` bid sh vs `577` ask sh -> 1.7% < 10%) -> also aborted!
+    eng.market_ws.books["tn_c"] = LiveBook(
+        token_id="tn_c", best_bid=0.60, best_ask=0.62, best_bid_size=9.98, best_ask_size=577.0, last_update_ts=time.time()
+    )
+    assert eng.place_entry(mkt, dec) is False
+    assert sent == []
+
+    # 3. `rest_fallback` book expires after 0.50s (not 2.0s)
+    old_rest_ts = time.time() - 0.65
+    eng.market_ws.books["ty_c"] = LiveBook(
+        token_id="ty_c", best_bid=0.48, best_ask=0.50, last_update_ts=old_rest_ts, source_event="rest_fallback"
+    )
+    eng.market_ws.books["tn_c"] = LiveBook(
+        token_id="tn_c", best_bid=0.50, best_ask=0.52, last_update_ts=old_rest_ts, source_event="rest_fallback"
+    )
+    yb_ref, _, degraded = eng.fetch_market_books(mkt)
+    assert degraded is False
+    assert yb_ref.best_ask == 0.52
+
+    # 4. Settlement guard: pre-redemption negative `api_pnl = -5.00` NEVER turns a settled WIN into a LOSS,
+    #    and failed initial auto-redeem queues into `pending_redeems` until drained!
+    redeem_calls = []
+    redeem_succeeds = [False]
+    eng.gamma = SimpleNamespace(
+        get_market_by_slug=lambda s: {
+            "slug": s,
+            "conditionId": "0xcond_win",
+            "outcomes": '["Up", "Down"]',
+            "outcomePrices": '["1", "0"]',
+            "clobTokenIds": '["ty_c", "tn_c"]',
+            "endDate": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    eng.btc_client = SimpleNamespace(
+        get_market_btc_snapshot=lambda m, prefer_open_twap=False: BtcSnapshot(
+            ts_utc=time.time(), spot_price=68_100.0, twap_60s=68_095.0, target_price=68_050.0
+        )
+    )
+    eng.redeem_mgr = SimpleNamespace(
+        try_redeem=lambda cid, slug: (redeem_calls.append(cid) or redeem_succeeds[0])
+    )
+    eng.data_api = SimpleNamespace(fetch_closed_realized_pnl=lambda addr, cid, tid: -5.00)
+
+    win_pos = LivePosition(
+        market_slug="btc-updown-5m-win",
+        market_id="mw",
+        condition_id="0xcond_win",
+        token_id="ty_c",
+        side="yes",
+        entry_time_iso=datetime.now(timezone.utc).isoformat(),
+        market_end_iso=(datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(),
+        entry_price_est=0.45,
+        shares_requested_est=11.11,
+        spent_usdc_requested=5.0,
+        stop_price=0.01,
+        target_price=68_050.0,
+        entry_strategy="meta_ens",
+        filled_shares=11.11,
+        filled_usdc=5.0,
+        avg_fill_price=0.45,
+        fill_confirmed=True,
+        entry_extra={"regime": "R1_flat", "branch": "r1_underdog"},
+    )
+    eng.handle_resolved_position(win_pos)
+    assert abs(eng.state.realized_pnl_today - 6.11) < 1e-6
+    assert eng.state.consecutive_losses == 0
+    assert len(eng.state.pending_redeems) == 1
+
+    redeem_succeeds[0] = True
+    eng.drain_pending_redeems(min_interval_sec=0.0)
+    assert eng.state.pending_redeems == []
+
+    # 5. Dual `/v2/positions` + legacy `/positions?redeemable=true` fallback
+    dapi = PolymarketDataApiV2Client()
+    dapi._get_url = lambda url, params=None, retries=3: (  # type: ignore[method-assign]
+        (200, {"data": []})
+        if "/v2/positions" in url
+        else (200, [{"conditionId": "0xlegacy_redeem", "slug": "btc-updown-5m-legacy"}])
+    )
+    assert dapi.fetch_redeemable_positions("0xuser") == [("0xlegacy_redeem", "btc-updown-5m-legacy")]
+
 
 
 

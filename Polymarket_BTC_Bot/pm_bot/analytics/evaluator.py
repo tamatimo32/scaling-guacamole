@@ -10,7 +10,10 @@ from pm_bot.config import Config
 from pm_bot.data_pipeline.historical_fetcher import build_synced_1s_panel
 from pm_bot.models import BtcSnapshot, LiveBook, LivePosition
 from pm_bot.strategies.base import create_strategy
-from pm_bot.strategies.custom_indicators import enrich_panel_with_multi_tf_indicators
+from pm_bot.strategies.custom_indicators import (
+    enrich_panel_with_meta_ens_features,
+    enrich_panel_with_multi_tf_indicators,
+)
 from pm_bot.strategies.quant_math import (
     bayesian_logit_update,
     brier_score,
@@ -139,7 +142,9 @@ def simulate_strategy_on_panel(
     """
     strategy = create_strategy(strategy_name)
     work_df = panel_df.copy()
-    if strategy.name == "bb_adx":
+    if strategy.name == "meta_ens":
+        work_df = enrich_panel_with_meta_ens_features(work_df)
+    elif strategy.name == "bb_adx":
         work_df = enrich_panel_with_multi_tf_indicators(work_df)
 
     work_df = work_df.sort_values(["slug", "ts_utc_sec"]).reset_index(drop=True)
@@ -187,7 +192,7 @@ def simulate_strategy_on_panel(
             continue
         # Basis-matched strike (`btc_twap_60s` at market open `secs_to_close == 300`, 98.96% settlement match)
         strike_btc = float(target_btc)
-        if use_open_twap_strike and strategy.name in {"quant", "bb_adx"} and "btc_twap_60s" in mkt_df.columns:
+        if use_open_twap_strike and strategy.name in {"quant", "bb_adx", "meta_ens"} and "btc_twap_60s" in mkt_df.columns:
             open_rows = mkt_df[mkt_df["secs_to_close"] == 300]
             if not open_rows.empty and not pd.isna(open_rows.iloc[0]["btc_twap_60s"]):
                 strike_btc = float(open_rows.iloc[0]["btc_twap_60s"])
@@ -207,6 +212,9 @@ def simulate_strategy_on_panel(
         entered_idx: Optional[int] = None
         decision = None
         actual_fill_px: Optional[float] = None
+        mkt_attempts = 0
+        max_mkt_attempts = int(getattr(Config, "ENTRY_MAX_ATTEMPTS_PER_MARKET", 1) or 0)
+        max_crash_drop = float(getattr(Config, "ENTRY_MAX_FAVORABLE_DROP", 0.03))
 
         for idx, row in enumerate(mkt_df.itertuples(index=False)):
             tau = float(row.secs_to_close)
@@ -274,10 +282,13 @@ def simulate_strategy_on_panel(
                 btc_1s_history=hist_slice,
             )
             if cand is not None:
+                mkt_attempts += 1
                 f_mid = float(row.pm_fill_price) if cand.side == "yes" else (1.0 - float(row.pm_fill_price))
                 f_ask = min(0.99, f_mid + hs)
-                if f_ask > cand.worst_buy + 1e-9:
-                    # FOK limit order rejected adverse post-latency slippage
+                if f_ask > cand.worst_buy + 1e-6 or (max_crash_drop > 0.0 and f_ask < cand.ask - max_crash_drop - 1e-6):
+                    # FAK limit order rejected adverse post-latency jump OR downside crash-through
+                    if max_mkt_attempts > 0 and mkt_attempts >= max_mkt_attempts:
+                        break
                     continue
                 entered_idx = idx
                 decision = cand
@@ -319,17 +330,22 @@ def simulate_strategy_on_panel(
         exit_ts_sec = end_ts
 
         for fwd_row in mkt_df.iloc[entered_idx + 1 :].itertuples(index=False):
-            if pd.isna(fwd_row.pm_yes_price):
+            if pd.isna(fwd_row.pm_obs_price) or pd.isna(fwd_row.pm_fill_price):
                 continue
             tau_f = float(fwd_row.secs_to_close)
             if tau_f <= 2.0:
                 break
-            side_mid = float(fwd_row.pm_yes_price) if decision.side == "yes" else (1.0 - float(fwd_row.pm_yes_price))
+            obs_side_mid = (
+                float(fwd_row.pm_obs_price) if decision.side == "yes" else (1.0 - float(fwd_row.pm_obs_price))
+            )
+            fill_side_mid = (
+                float(fwd_row.pm_fill_price) if decision.side == "yes" else (1.0 - float(fwd_row.pm_fill_price))
+            )
             hs = max(0.005, float(assumed_half_spread))
             fwd_book = LiveBook(
                 token_id=decision.token_id,
-                best_bid=max(0.01, side_mid - hs),
-                best_ask=min(0.99, side_mid + hs),
+                best_bid=max(0.01, obs_side_mid - hs),
+                best_ask=min(0.99, obs_side_mid + hs),
                 tick_size=0.01,
                 last_update_ts=float(fwd_row.ts_utc_sec),
             )
@@ -348,7 +364,8 @@ def simulate_strategy_on_panel(
             )
             sig = strategy.evaluate_exit(pos, fwd_book, fwd_btc, tau_f)
             if sig is not None:
-                exit_reason, exit_px = sig
+                exit_reason, _ = sig
+                exit_px = max(0.01, fill_side_mid - hs)
                 exit_fee = polymarket_taker_fee_usdc(shares, exit_px, Config.TAKER_FEE_COEFF_BTC_SHORT)
                 exit_ts_sec = int(fwd_row.ts_utc_sec)
                 break
@@ -373,6 +390,8 @@ def simulate_strategy_on_panel(
                 "entry_hour_utc": int(entry_dt.hour),
                 "slug": str(slug),
                 "strategy": strategy.name,
+                "regime": str((decision.extra or {}).get("regime", "")),
+                "branch": str((decision.extra or {}).get("branch", "")),
                 "zone": zone,
                 "secs_to_close": round(decision.secs_to_close, 1),
                 "side": decision.side,
@@ -526,7 +545,7 @@ def write_html_evaluation_report(
 </head>
 <body>
 <div class="wrap">
-  <h1>Polymarket BTC 5-Min — Quantitative Strategy & Calibration Report</h1>
+  <h1>Polymarket BTC 5-Min — Quantitative Strategy &amp; Calibration Report ({str(trades_df['strategy'].iloc[0]).upper() if ('strategy' in trades_df.columns and not trades_df.empty) else 'EVALUATION'})</h1>
   <div class="grid">
     <div class="card"><div class="label">Trades</div><div class="val">{metrics.get('trades', 0)}</div></div>
     <div class="card"><div class="label">Net P&amp;L (1x Cost)</div><div class="val">${metrics.get('total_net_pnl_usdc', 0.0):+.2f}</div></div>

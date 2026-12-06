@@ -76,16 +76,22 @@ class BaseStrategy(ABC):
 
 def create_strategy(name: Optional[str] = None) -> BaseStrategy:
     key = (name or Config.ACTIVE_STRATEGY).strip().lower()
-    if key in {"classic", "momentum", "classic_late_entry"}:
-        from pm_bot.strategies.classic_late_entry import ClassicLateEntryStrategy
+    if key in {"meta_ens", "s5", "s5_meta_ens", "meta", "ensemble"}:
+        from pm_bot.strategies.meta_ens_strategy import MetaEnsStrategy
 
-        return ClassicLateEntryStrategy()
-    if key in {"quant", "pdf", "quant_pdf"}:
-        from pm_bot.strategies.quant_pdf_strategy import QuantPdfStrategy
-
-        return QuantPdfStrategy()
+        return MetaEnsStrategy()
     if key in {"bb_adx", "indicators", "dmi_bb"}:
         from pm_bot.strategies.bb_adx_strategy import BbAdxStrategy
 
         return BbAdxStrategy()
-    raise ValueError(f"Unknown strategy {key!r}. Valid choices: 'classic', 'quant', or 'bb_adx'.")
+    if key in {"quant", "pdf", "quant_pdf"}:
+        from pm_bot.strategies.quant_pdf_strategy import QuantPdfStrategy
+
+        return QuantPdfStrategy()
+    if key in {"classic", "momentum", "classic_late_entry"}:
+        from pm_bot.strategies.classic_late_entry import ClassicLateEntryStrategy
+
+        return ClassicLateEntryStrategy()
+    raise ValueError(
+        f"Unknown strategy {key!r}. Valid choices: 'meta_ens', 'bb_adx', 'quant', or 'classic'."
+    )
