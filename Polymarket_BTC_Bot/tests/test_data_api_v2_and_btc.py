@@ -749,6 +749,151 @@ def test_polymarket_2026_unified_sdk_relayer_and_builder(monkeypatch):
         Config.set_dry_run(True)
 
 
+def test_prewarm_ws_preflight_and_fak_min_depth_guard(tmp_path):
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from pm_bot.clients.clob_ws import MarketWsClient
+    from pm_bot.clients.trader import OrderType, Trader
+    from pm_bot.config import Config
+    from pm_bot.execution.live_engine import LiveBotEngine
+    from pm_bot.models import LiveBook, TradeDecision
+
+    # 1. Fix #1: Trader.prewarm_market warms SecureClient metadata + secure_clob socket once per slug
+    meta_calls = []
+    ok_pings = []
+
+    class FakeMetaCache:
+        def resolve_market(self, ctx, *, token_id):
+            meta_calls.append(("market", token_id))
+
+        def resolve_builder_taker_fee_rate(self, ctx, *, builder_code):
+            meta_calls.append(("builder", builder_code))
+
+    class FakeSecClob:
+        def get_json(self, path):
+            ok_pings.append(path)
+            return {"ok": "OK"}
+
+    class FakeSecureClient:
+        _is_unified_polymarket_client = True
+        _is_secure_polymarket_client = True
+
+        def __init__(self):
+            self._ctx = SimpleNamespace(order_metadata=FakeMetaCache(), secure_clob=FakeSecClob())
+
+    tr = Trader(require_auth=False)
+    tr.authenticated = True
+    tr.builder_code = "0x" + ("cd" * 32)
+    tr.client = FakeSecureClient()
+
+    sample_mkt = {
+        "slug": "btc-updown-5m-1796520000",
+        "market_id": "m_pw",
+        "condition_id": "0xcond_pw",
+        "tokens": {"yes": {"token_id": "ty_pw"}, "no": {"token_id": "tn_pw"}},
+        "end_time": datetime.now(timezone.utc) + timedelta(seconds=80),
+    }
+    assert tr.prewarm_market(sample_mkt) is True
+    assert len(meta_calls) == 2
+    assert ok_pings == ["/ok"]
+    # Second call for the same 5-minute slug is a 0ms cache hit with zero extra network calls
+    assert tr.prewarm_market(sample_mkt) is True
+    assert len(meta_calls) == 2
+    assert len(ok_pings) == 1
+
+    # 2. Fix #2 & Fix #3: Pre-flight WS ask jump guard, $2.00 FAK min-depth guard, and partial FAK fill accounting
+    orig_state = Config.STATE_FILE
+    orig_csv = Config.LIVE_TRADES_CSV
+    try:
+        Config.set_dry_run(False)
+        Config.STATE_FILE = str(tmp_path / "real_live_state.json")
+        Config.LIVE_TRADES_CSV = str(tmp_path / "real_live_trades.csv")
+
+        eng = LiveBotEngine.__new__(LiveBotEngine)
+        eng._state_lock = threading.Lock()
+        eng.state = eng._load_state()
+        eng.market_ws = MarketWsClient()
+        eng.telegram = SimpleNamespace(notify_entry=lambda **kw: None, notify_alert=lambda **kw: None)
+        eng.reconciler = SimpleNamespace(ensure_market_subscription=lambda cid: None)
+
+        sent_orders = []
+
+        class StubFakTrader:
+            authenticated = True
+
+            def __init__(self):
+                self.bal = 31.0
+
+            def get_balance_usdc(self, *, force_refresh=False):
+                return self.bal
+
+            def adjust_cached_balance(self, delta):
+                self.bal = round(self.bal + delta, 2)
+
+            def buy_market(self, token_id, usdc_amount, worst_price, order_type):
+                sent_orders.append((token_id, usdc_amount, worst_price, order_type))
+                # Partial FAK fill: 6.0 shares @ $0.64 = $3.84 spent out of $5.00 requested
+                return {
+                    "success": True,
+                    "orderID": "0xfak_partial",
+                    "status": "matched",
+                    "takingAmount": "6.0",
+                    "makingAmount": "3.84",
+                }
+
+        eng.trader = StubFakTrader()
+
+        dec = TradeDecision(
+            side="no",
+            token_id="tn_pw",
+            bid=0.61,
+            ask=0.62,
+            tick=0.01,
+            worst_buy=0.64,
+            stake_usdc=5.0,
+            est_shares=8.0645,
+            stop_price=0.0,
+            strategy_name="bb_adx",
+            secs_to_close=72.0,
+            yes_mid=0.38,
+            no_mid=0.62,
+            yes_spread=0.01,
+            no_spread=0.01,
+            model_prob=0.71,
+            net_edge=0.078,
+        )
+
+        # Case A: WS already jumped ask to 0.76 (> worst_buy 0.64) -> aborts in 0ms without sending HTTP POST
+        eng.market_ws.sync_from_rest_book(
+            LiveBook(token_id="tn_pw", best_bid=0.74, best_ask=0.76, best_ask_size=25.0, last_update_ts=time.time())
+        )
+        assert eng.place_entry(sample_mkt, dec) is False
+        assert len(sent_orders) == 0
+
+        # Case B: Ask is right at cap 0.64 with only 1.0 share ($0.64 < $2.00 min) -> blocks dust fill
+        eng.market_ws.sync_from_rest_book(
+            LiveBook(token_id="tn_pw", best_bid=0.62, best_ask=0.64, best_ask_size=1.0, last_update_ts=time.time())
+        )
+        assert eng.place_entry(sample_mkt, dec) is False
+        assert len(sent_orders) == 0
+
+        # Case C: Healthy depth ($6.40 >= $2.00) -> fires OrderType.FAK and records exact $3.84 partial fill!
+        eng.market_ws.sync_from_rest_book(
+            LiveBook(token_id="tn_pw", best_bid=0.62, best_ask=0.63, best_ask_size=10.0, last_update_ts=time.time())
+        )
+        assert eng.place_entry(sample_mkt, dec) is True
+        assert len(sent_orders) == 1
+        assert sent_orders[0][3] == OrderType.FAK
+        assert eng.trader.bal == 27.16  # 31.00 - 3.84 exact partial spend
+        assert eng.get_position().filled_shares == 6.0
+    finally:
+        Config.set_dry_run(True)
+        Config.STATE_FILE = orig_state
+        Config.LIVE_TRADES_CSV = orig_csv
+
+
 
 
 

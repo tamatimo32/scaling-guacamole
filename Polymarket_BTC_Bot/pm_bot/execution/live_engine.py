@@ -395,24 +395,58 @@ class LiveBotEngine:
                 log(f"Skipping entry on {slug}: insufficient USDC ({bal:.2f})")
                 return False
 
+        # Pre-flight 0ms WS check + $2.00 minimum depth guard right before network send
+        use_fak = bool(getattr(Config, "ENTRY_USE_FAK", True) or Config.ENTRY_FOK_THEN_FAK)
+        min_fak_usdc = min(float(d.stake_usdc), max(0.0, float(getattr(Config, "ENTRY_MIN_FAK_DEPTH_USDC", 2.0))))
+        ws_mgr = getattr(self, "market_ws", None)
+        latest_ws = ws_mgr.get_live_book(d.token_id) if ws_mgr is not None else None
+        cur_ask = latest_ws.best_ask if (latest_ws is not None and latest_ws.best_ask is not None) else d.ask
+        cur_asz = latest_ws.best_ask_size if (latest_ws is not None and latest_ws.best_ask_size is not None) else d.ask_size
+
+        if cur_ask > d.worst_buy + 1e-9:
+            log(
+                f"[{self._mode_label()}] Skip {slug}: live WS ask jumped {d.ask:.3f} -> {cur_ask:.3f} "
+                f"(> worst={d.worst_buy:.3f}) before order send"
+            )
+            self.set_cooldown(0.20)
+            return False
+
+        if (
+            use_fak
+            and min_fak_usdc > 0.0
+            and cur_asz is not None
+            and cur_asz > 0.0
+            and (d.worst_buy - cur_ask) < ((d.tick or 0.01) - 1e-9)
+            and (cur_asz * cur_ask) + 1e-6 < min_fak_usdc
+        ):
+            log(
+                f"[{self._mode_label()}] Skip {slug}: thin ask depth ${cur_asz * cur_ask:.2f} "
+                f"< ${min_fak_usdc:.2f} min at cap {cur_ask:.3f}"
+            )
+            self.set_cooldown(0.35)
+            return False
+
         if Config.DRY_RUN:
             ok_fill, filled_sh, filled_usdc, avg_px, fill_note = self.trader.simulate_fok_buy_rest(
                 d.token_id,
                 d.stake_usdc,
                 d.worst_buy,
-                fallback_ask=d.ask,
-                fallback_ask_size=d.ask_size,
-                allow_fak=Config.ENTRY_FOK_THEN_FAK,
+                fallback_ask=cur_ask,
+                fallback_ask_size=cur_asz,
+                allow_fak=use_fak,
+                min_fill_usdc=(min_fak_usdc if use_fak else 0.0),
             )
             if not ok_fill:
-                # Immediately update cached WS book with the live L2 REST book observed during FOK check
-                self.market_ws.sync_from_rest_book(self.trader.last_rest_book.get(str(d.token_id)))
+                # Immediately update cached WS book with the live L2 REST book observed during FOK/FAK check
+                if ws_mgr is not None:
+                    ws_mgr.sync_from_rest_book(self.trader.last_rest_book.get(str(d.token_id)))
+                fail_st = "dry_run_fak_unfilled" if use_fak else "dry_run_fok_unfilled"
                 log(
                     f"[DRY_RUN] ENTRY_FAIL {slug} | strat={d.strategy_name} side={d.side.upper()} "
                     f"ask={d.ask:.3f} worst={d.worst_buy:.3f}: {fill_note}"
                 )
-                self._write_decision_csv("ENTRY_FAIL", market, d, status="dry_run_fok_unfilled", note=fill_note)
-                self.set_cooldown(min(0.5, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
+                self._write_decision_csv("ENTRY_FAIL", market, d, status=fail_st, note=fill_note)
+                self.set_cooldown(min(0.35, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
                 return False
             oid = f"DRY-{int(time.time() * 1000)}"
             pos = self._build_position_from_fill(market, d, oid, "dry_run_filled", filled_sh, filled_usdc, avg_px)
@@ -424,7 +458,7 @@ class LiveBotEngine:
             )
             log(
                 f"[DRY_RUN] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} "
-                f"@ {avg_px:.3f} (ask={d.ask:.3f}) shares={filled_sh:.2f} edge={d.net_edge or 0:+.3f}"
+                f"@ {avg_px:.3f} (ask={d.ask:.3f}) shares={filled_sh:.2f} (${filled_usdc:.2f}) edge={d.net_edge or 0:+.3f}"
             )
             self.telegram.notify_entry(
                 mode="DRY_RUN",
@@ -442,32 +476,47 @@ class LiveBotEngine:
             )
             return True
 
-        # LIVE execution with instant FOK fill extraction + UserChannelReconciler + 0.5s REST fallback
+        # LIVE execution: price-capped FAK (default) or FOK + instant fill extraction + 0.5s REST fallback
         def _scale_amt(v: Any) -> float:
             val = sf(v, 0.0) or 0.0
             return (val / 1_000_000.0) if val > 10_000.0 else val
 
+        primary_use_fak = bool(getattr(Config, "ENTRY_USE_FAK", True))
+        primary_ot = OrderType.FAK if primary_use_fak else OrderType.FOK
         resp: Optional[dict[str, Any]] = None
-        fok_unfilled_tokens = ("FOK", "FULLY FILLED", "KILLED", "COULD NOT", "COULDN'T", "UNMATCHED", "NO MATCH")
+        unfilled_tokens = (
+            "FOK",
+            "FAK",
+            "FULLY FILLED",
+            "KILLED",
+            "COULD NOT",
+            "COULDN'T",
+            "UNMATCHED",
+            "NO MATCH",
+            "NO ORDERS FOUND",
+            "INSUFFICIENT LIQUIDITY",
+        )
         for attempt in range(max(1, Config.ENTRY_API_MAX_RETRIES)):
             try:
-                resp = self.trader.buy_market(d.token_id, d.stake_usdc, d.worst_buy, OrderType.FOK)
+                resp = self.trader.buy_market(d.token_id, d.stake_usdc, d.worst_buy, primary_ot)
                 break
             except Exception as e:
                 err_s = str(e).upper()
-                if any(tok in err_s for tok in fok_unfilled_tokens):
-                    if Config.ENTRY_FOK_THEN_FAK:
+                if any(tok in err_s for tok in unfilled_tokens):
+                    if (not primary_use_fak) and Config.ENTRY_FOK_THEN_FAK:
                         resp = {"success": False, "errorMsg": str(e)}
                         break
                     rb = self.trader.get_live_book_rest(d.token_id)
-                    self.market_ws.sync_from_rest_book(rb)
+                    if ws_mgr is not None:
+                        ws_mgr.sync_from_rest_book(rb)
                     live_ask_s = f"{rb.best_ask:.3f}" if (rb and rb.best_ask is not None) else "None"
+                    fail_lbl = "fak_unfilled" if primary_use_fak else "fok_unfilled"
                     log(
                         f"[LIVE] ENTRY_FAIL {slug} | side={d.side.upper()} ask={d.ask:.3f} "
                         f"worst={d.worst_buy:.3f} (live_ask={live_ask_s}): {e}"
                     )
-                    self._write_decision_csv("ENTRY_FAIL", market, d, status="fok_unfilled", note=f"{e} (live_ask={live_ask_s})")
-                    self.set_cooldown(min(0.5, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
+                    self._write_decision_csv("ENTRY_FAIL", market, d, status=fail_lbl, note=f"{e} (live_ask={live_ask_s})")
+                    self.set_cooldown(min(0.35, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
                     return False
                 if attempt + 1 < Config.ENTRY_API_MAX_RETRIES:
                     time.sleep(min(Config.ENTRY_API_RETRY_BASE_SEC * (2 ** attempt), Config.ENTRY_API_RETRY_MAX_SEC))
@@ -477,7 +526,7 @@ class LiveBotEngine:
                 self.set_cooldown(Config.COOLDOWN_AFTER_FAILURE_SEC)
                 return False
 
-        if resp and not resp.get("success") and Config.ENTRY_FOK_THEN_FAK:
+        if resp and not resp.get("success") and (not primary_use_fak) and Config.ENTRY_FOK_THEN_FAK:
             try:
                 resp = self.trader.buy_market(d.token_id, d.stake_usdc, d.worst_buy, OrderType.FAK)
             except Exception as e:
@@ -488,11 +537,12 @@ class LiveBotEngine:
 
         if not resp or not resp.get("success") or not resp.get("orderID"):
             rb = self.trader.get_live_book_rest(d.token_id)
-            self.market_ws.sync_from_rest_book(rb)
+            if ws_mgr is not None:
+                ws_mgr.sync_from_rest_book(rb)
             rej_code = str((resp or {}).get("code") or "rejected")
             log(f"[LIVE] ENTRY_FAIL {slug} | side={d.side.upper()} rejected ({rej_code}): {resp}")
             self._write_decision_csv("ENTRY_FAIL", market, d, status=rej_code, note=json.dumps(resp or {}))
-            self.set_cooldown(min(0.5, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
+            self.set_cooldown(min(0.35, float(Config.COOLDOWN_AFTER_FAILURE_SEC)))
             return False
 
         oid = str(resp["orderID"])
@@ -606,7 +656,10 @@ class LiveBotEngine:
             "ENTRY", market, d, order_id=oid, matched_shares=sh, usdc_amount=usdc_spent,
             status=fill_status, note="live_fill"
         )
-        log(f"[LIVE] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} @ {avg_px:.3f} shares={sh:.4f}")
+        log(
+            f"[LIVE] ENTERED {slug} | strat={d.strategy_name} side={d.side.upper()} "
+            f"@ {avg_px:.3f} shares={sh:.4f} (${usdc_spent:.2f})"
+        )
         self.telegram.notify_entry(
             mode="LIVE",
             slug=slug,
@@ -1120,11 +1173,20 @@ class LiveBotEngine:
                 ]
                 closest = sorted_mkts[0]
                 closest_secs = (closest["end_time"] - now_dt).total_seconds()
+                if closest_secs <= 115.0:
+                    self.btc_client.touch_hot_window(12.0)
 
                 if not candidates:
-                    if not Config.DRY_RUN and 96.0 <= closest_secs <= 125.0 and self.trader.balance_cache_age_sec > 12.0:
-                        # Pre-warm balance cache right before the 50..95s entry window so hot-window checks take 0ms
-                        self.trader.get_balance_usdc(force_refresh=True)
+                    if not Config.DRY_RUN and 45.0 <= closest_secs <= 135.0:
+                        # Fix #1: Pre-warm SecureClient market metadata + keep secure_clob HTTP/2 socket warm
+                        prewarm_fn = getattr(self.trader, "prewarm_market", None)
+                        if callable(prewarm_fn):
+                            prewarm_fn(closest)
+                        keepalive_fn = getattr(self.trader, "keepalive_clob_async", None)
+                        if callable(keepalive_fn):
+                            keepalive_fn()
+                        if 96.0 <= closest_secs <= 135.0 and self.trader.balance_cache_age_sec > 12.0:
+                            self.trader.get_balance_usdc(force_refresh=True)
                     if Config.VERBOSE and (time.time() - last_status_log) >= Config.MARKETS_LOG_INTERVAL_SEC:
                         btc_s = self.btc_client.get_market_btc_snapshot(closest, prefer_open_twap=use_quant_twap)
                         log(
@@ -1140,10 +1202,30 @@ class LiveBotEngine:
                     candidates,
                     key=lambda m: abs((m["end_time"] - now_dt).total_seconds() - Config.ENTRY_TARGET_SEC),
                 )
+                slug = target_mkt["slug"]
+                self.btc_client.touch_hot_window(12.0)
+
+                # Fix #1 safety net: ensure metadata + keep-alive socket are warm even if bot booted mid-window
+                if not Config.DRY_RUN:
+                    prewarm_fn = getattr(self.trader, "prewarm_market", None)
+                    if callable(prewarm_fn):
+                        prewarm_fn(target_mkt)
+                    keepalive_fn = getattr(self.trader, "keepalive_clob_async", None)
+                    if callable(keepalive_fn):
+                        keepalive_fn()
+
+                # Fix #2: Compute BTC spot + multi-TF BB/ADX indicators FIRST, then read fresh WS books LAST
+                # (<1ms before `evaluate_entry` & `place_entry`) to eliminate stale-quote mismatch!
+                btc_snap = self.btc_client.get_market_btc_snapshot(target_mkt, prefer_open_twap=use_quant_twap)
+                btc_hist = (
+                    self.btc_client.get_live_indicator_frame(btc_snap.spot_price)
+                    if use_quant_twap
+                    else None
+                )
+
                 secs_left = (target_mkt["end_time"] - utc_now()).total_seconds()
                 yb, nb, used_rest = self.fetch_market_books(target_mkt)
 
-                slug = target_mkt["slug"]
                 self._rest_fallback_streak[slug] = (self._rest_fallback_streak.get(slug, 0) + 1) if used_rest else 0
                 if self._rest_fallback_streak[slug] == 3:
                     # Self-heal if Polymarket dropped a dynamic rollover subscription
@@ -1161,12 +1243,6 @@ class LiveBotEngine:
                     time.sleep(self._poll_interval(secs_left, in_window=True))
                     continue
 
-                btc_snap = self.btc_client.get_market_btc_snapshot(target_mkt, prefer_open_twap=use_quant_twap)
-                btc_hist = (
-                    self.btc_client.get_live_indicator_frame(btc_snap.spot_price)
-                    if use_quant_twap
-                    else None
-                )
                 reasons: list[str] = []
                 decision = self.strategy.evaluate_entry(
                     target_mkt,

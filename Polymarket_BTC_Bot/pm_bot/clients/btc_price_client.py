@@ -68,7 +68,13 @@ class BtcPriceClient:
         self._ws_thread: Optional[threading.Thread] = None
         self._poller_thread: Optional[threading.Thread] = None
         self._last_topup_ts: float = 0.0
+        self._hot_until_ts: float = 0.0
         self._ws: Any = None
+
+    def touch_hot_window(self, duration_sec: float = 12.0) -> None:
+        """Speed up background BTC spot polling (~0.38s cadence) during active entry windows."""
+        with self._lock:
+            self._hot_until_ts = max(self._hot_until_ts, time.time() + max(1.0, float(duration_sec)))
 
     # ------------------------------------------------------------------
     # Live lifecycle
@@ -138,7 +144,11 @@ class BtcPriceClient:
             return None
 
         try:
-            while not self._stop_event.wait(1.0):
+            while True:
+                with self._lock:
+                    wait_sec = 0.38 if time.time() < self._hot_until_ts else 1.0
+                if self._stop_event.wait(wait_sec):
+                    break
                 now_ts = time.time()
                 now_sec = int(now_ts)
                 with self._lock:
@@ -292,7 +302,7 @@ class BtcPriceClient:
                 continue
         return None
 
-    def get_live_spot(self, max_cache_age_sec: float = 0.35) -> tuple[Optional[float], str]:
+    def get_live_spot(self, max_cache_age_sec: float = 0.75) -> tuple[Optional[float], str]:
         now_ts = time.time()
         with self._lock:
             if self._last_spot is not None and (now_ts - self._last_spot_ts) <= max_cache_age_sec:
