@@ -16,7 +16,7 @@ from pm_bot.clients.data_api_v2 import PolymarketDataApiV2Client
 from pm_bot.clients.gamma_client import GammaClient
 from pm_bot.clients.telegram_notifier import TelegramNotifier
 from pm_bot.clients.trader import OrderType, RedeemManager, Trader
-from pm_bot.config import Config, _strategy_data_path, normalize_strategy_name
+from pm_bot.config import Config, normalize_strategy_name
 from pm_bot.models import LiveBook, LivePosition, PendingOrder, RuntimeState, TradeDecision
 from pm_bot.strategies.base import BaseStrategy, create_strategy
 from pm_bot.strategies.quant_math import polymarket_taker_fee_usdc
@@ -46,7 +46,7 @@ class LiveBotEngine:
         self.strategy: BaseStrategy = strategy or create_strategy(Config.ACTIVE_STRATEGY)
         # If caller injected an explicit strategy object without overriding STATE_FILE (e.g. in custom scripts),
         # bind runtime files to `(Config.DRY_RUN, self.strategy.name)` so strategies never share files.
-        default_bound_state = _strategy_data_path(Config.DRY_RUN, Config.ACTIVE_STRATEGY, "state.json")
+        default_bound_state = Config.default_state_path(Config.DRY_RUN, Config.ACTIVE_STRATEGY)
         if normalize_strategy_name(self.strategy.name) != normalize_strategy_name(Config.ACTIVE_STRATEGY):
             if Path(Config.STATE_FILE).resolve() == Path(default_bound_state).resolve():
                 Config.set_strategy(self.strategy.name)

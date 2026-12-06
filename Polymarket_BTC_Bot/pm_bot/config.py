@@ -306,6 +306,18 @@ class Config:
             cls.CONSOLE_LOG_FILE = _strategy_data_path("REAL_LIVE_CONSOLE_LOG_FILE", "real_live", strat, "console.log")
 
     @classmethod
+    def default_state_path(
+        cls,
+        dry_run: Optional[bool] = None,
+        strategy: Optional[str] = None,
+    ) -> str:
+        is_dry = cls.DRY_RUN if dry_run is None else bool(dry_run)
+        strat = normalize_strategy_name(strategy or cls.ACTIVE_STRATEGY, default="meta_ens")
+        if is_dry:
+            return _strategy_data_path("DRY_RUN_STATE_FILE", "dry_run", strat, "state.json")
+        return _strategy_data_path("REAL_LIVE_STATE_FILE", "real_live", strat, "state.json")
+
+    @classmethod
     def set_dry_run(cls, dry_run: bool, strategy: Optional[str] = None) -> None:
         """Switch mode (and optional strategy) and bind isolated output files."""
         cls.bind_runtime_files(dry_run=bool(dry_run), strategy=strategy)
