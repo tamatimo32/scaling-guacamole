@@ -1249,6 +1249,87 @@ def test_crash_through_abort_rest_expiry_and_settlement_safety(tmp_path, monkeyp
     assert dapi.fetch_redeemable_positions("0xuser") == [("0xlegacy_redeem", "btc-updown-5m-legacy")]
 
 
+def test_live_bot_engine_full_init_and_single_cycle(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    import requests
+    from pm_bot.config import Config
+    from pm_bot.execution.live_engine import LiveBotEngine
+    from pm_bot.models import BtcSnapshot, LiveBook
+    from pm_bot.strategies.base import create_strategy
+
+    # Route DRY_RUN_* env paths into tmp_path so full LiveBotEngine() __init__ + run(max_cycles=1) never touches data/
+    monkeypatch.setenv("DRY_RUN_STATE_FILE", str(tmp_path / "dry_{strategy}_state.json"))
+    monkeypatch.setenv("DRY_RUN_TRADES_CSV", str(tmp_path / "dry_{strategy}_trades.csv"))
+    monkeypatch.setenv("DRY_RUN_AUDIT_JSONL", str(tmp_path / "dry_{strategy}_audit.jsonl"))
+    monkeypatch.setenv("DRY_RUN_CONSOLE_LOG_FILE", str(tmp_path / "dry_{strategy}_console.log"))
+    monkeypatch.setattr(Config, "TELEGRAM_ENABLED", False)
+    monkeypatch.setattr(Config, "FINAL_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(Config, "HOT_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(Config, "POLL_SECONDS", 0.01)
+
+    try:
+        # 1. Full LiveBotEngine() __init__ with default meta_ens
+        Config.bind_runtime_files(True, "meta_ens")
+        eng_meta = LiveBotEngine(strategy=create_strategy("meta_ens"))
+        assert eng_meta.strategy.name == "meta_ens"
+        assert eng_meta.state.strategy == "meta_ens"
+        assert Config.STATE_FILE.endswith("dry_meta_ens_state.json")
+
+        # 2. Passing explicit bb_adx strategy auto-rebinds files cleanly without TypeError
+        eng_bb = LiveBotEngine(strategy=create_strategy("bb_adx"))
+        assert eng_bb.strategy.name == "bb_adx"
+        assert eng_bb.state.strategy == "bb_adx"
+        assert Config.STATE_FILE.endswith("dry_bb_adx_state.json")
+
+        # 3. Full 1-cycle dry-run execution of LiveBotEngine.run(max_cycles=1)
+        monkeypatch.setattr(requests, "get", lambda url, timeout=10: SimpleNamespace(raise_for_status=lambda: None))
+        eng_meta.btc_client.start = lambda seed_history_sec=900: None  # type: ignore[method-assign]
+        eng_meta.btc_client.stop = lambda: None  # type: ignore[method-assign]
+        eng_meta.market_ws.start = lambda: None  # type: ignore[method-assign]
+        eng_meta.market_ws.stop = lambda: None  # type: ignore[method-assign]
+        eng_meta.reconciler.start = lambda: None  # type: ignore[method-assign]
+        eng_meta.reconciler.stop = lambda: None  # type: ignore[method-assign]
+
+        now_dt = datetime.now(timezone.utc)
+        end_dt = now_dt + timedelta(seconds=70)
+        eng_meta.gamma.get_active_btc_5m_markets = lambda: [  # type: ignore[method-assign]
+            {
+                "id": "m_e2e",
+                "slug": "btc-updown-5m-e2e",
+                "conditionId": "0xcond_e2e",
+                "outcomes": '["Up", "Down"]',
+                "outcomePrices": '["0.50", "0.50"]',
+                "clobTokenIds": '["ty_e2e", "tn_e2e"]',
+                "startDate": (end_dt - timedelta(seconds=300)).isoformat(),
+                "endDate": end_dt.isoformat(),
+            }
+        ]
+        eng_meta.market_ws.ensure_assets_subscribed = lambda tids: False  # type: ignore[method-assign]
+        eng_meta.market_ws.books["ty_e2e"] = LiveBook(
+            "ty_e2e", best_bid=0.49, best_ask=0.51, best_bid_size=50.0, best_ask_size=50.0
+        )
+        eng_meta.market_ws.books["tn_e2e"] = LiveBook(
+            "tn_e2e", best_bid=0.49, best_ask=0.51, best_bid_size=50.0, best_ask_size=50.0
+        )
+        eng_meta.btc_client.get_market_btc_snapshot = lambda m, prefer_open_twap=False: BtcSnapshot(  # type: ignore[method-assign]
+            ts_utc=now_dt.timestamp(),
+            spot_price=68_002.0,
+            twap_60s=68_001.0,
+            target_price=68_000.0,
+            rv_60s_per_sqrt_sec=0.00010,
+        )
+        Config.bind_runtime_files(True, "meta_ens")
+        eng_meta.run(max_cycles=1)
+    finally:
+        monkeypatch.delenv("DRY_RUN_STATE_FILE", raising=False)
+        monkeypatch.delenv("DRY_RUN_TRADES_CSV", raising=False)
+        monkeypatch.delenv("DRY_RUN_AUDIT_JSONL", raising=False)
+        monkeypatch.delenv("DRY_RUN_CONSOLE_LOG_FILE", raising=False)
+        Config.bind_runtime_files(True, "meta_ens")
+
+
+
 
 
 
